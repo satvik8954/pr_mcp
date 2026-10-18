@@ -1,0 +1,29 @@
+{
+  "id": "com.satvik.premierebridge",
+  "name": "Premiere Bridge",
+  "version": "1.0.0",
+  "main": "index.html",
+  "manifestVersion": 5,
+  "host": {
+    "app": "premierepro",
+    "minVersion": "25.6.0"
+  },
+  "requiredPermissions": {
+    "network": {
+      "domains": "all"
+    },
+    "localFileSystem": "fullAccess",
+    "allowCodeGenerationFromStrings": true
+  },
+  "entrypoints": [
+    {
+      "type": "panel",
+      "id": "bridgePanel",
+      "label": { "default": "Premiere Bridge" },
+      "minimumSize": { "width": 220, "height": 120 },
+      "maximumSize": { "width": 2000, "height": 2000 },
+      "preferredDockedSize": { "width": 260, "height": 200 },
+      "preferredFloatingSize": { "width": 320, "height": 240 }
+    }
+  ]
+}

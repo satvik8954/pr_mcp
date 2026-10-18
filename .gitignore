@@ -1,0 +1,8 @@
+node_modules/
+
+# UXP CLI session file (per machine)
+plugin/.uxprc
+
+# Scratch test project and generated media; only the generator is tracked
+scratch/*
+!scratch/make_media.py

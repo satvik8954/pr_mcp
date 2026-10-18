@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font-family: sans-serif; font-size: 11px; color: #ddd; padding: 8px; margin: 0; }
+    #status { font-weight: bold; margin-bottom: 6px; }
+    .ok { color: #6c6; } .bad { color: #e77; }
+    #log { white-space: pre-wrap; font-family: monospace; font-size: 10px; color: #aaa; }
+    #port { width: 60px; }
+  </style>
+</head>
+<body>
+  <div id="status" class="bad">Disconnected</div>
+  <div>Port <input id="port" type="number" value="47823"> <button id="reconnect">Reconnect</button></div>
+  <div id="log"></div>
+  <script src="main.js"></script>
+</body>
+</html>
