@@ -1,168 +1,303 @@
-# Premiere Bridge
+<div align="center">
 
-Control Adobe Premiere Pro 2026 (Windows) from Claude with text tool calls instead of screenshots and clicks.
+# 🎬 Premiere Bridge
 
-```
-Claude Code ──stdio/MCP──▶ server/index.js ──WebSocket 127.0.0.1:47823──▶ plugin/ (UXP panel inside Premiere)
-```
+**Drive Adobe Premiere Pro with text instead of clicks.**
 
-- `plugin/`: UXP panel (`manifest.json`, `index.html`, `main.js`, `commands.js`). It connects out to the server and runs commands against the active project and sequence through the `premierepro` UXP API.
-- `server/`: Node MCP server (stdio). It hosts the WebSocket and exposes the tools. Every tool returns one line of compact JSON.
+An MCP server + UXP panel that let Claude (or any MCP client) read and edit your Premiere timeline<br>
+through one-line tool calls that return compact JSON, with no screenshots and no mouse automation.
 
-Requirements: Premiere Pro 25.6 or later (built against 26.5.1) and Node 18 or later (22 is installed).
+![Premiere Pro](https://img.shields.io/badge/Premiere_Pro-2026_(26.5)-9999FF?logo=adobepremierepro&logoColor=white)
+![MCP](https://img.shields.io/badge/MCP-stdio-000000?logo=anthropic&logoColor=white)
+![Node](https://img.shields.io/badge/Node-%E2%89%A518-339933?logo=nodedotjs&logoColor=white)
+![UXP](https://img.shields.io/badge/Adobe-UXP-FF0000?logo=adobe&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-11-0078D6?logo=windows&logoColor=white)
 
-## 1. Install the plugin
+[Quick start](#-quick-start) · [Tools](#-tools) · [Workflow](#-example-reel-workflow) · [How it works](#-how-it-works) · [Troubleshooting](#-troubleshooting)
 
-The panel must be **open** for the bridge to work, because UXP only runs a panel's code while it is shown. The panel can float or be docked.
+</div>
 
-### Option A, used on this laptop (no Creative Cloud app): `load-plugin.cmd`
-This laptop has no Creative Cloud app, so UXP Developer Tool can't be installed. Adobe's command-line devtools (`@adobe/uxp-devtools-cli`, installed in `tools/uxp-cli/`) do the same job. Verified 2026-10-18 on Premiere 26.5.1.
+---
 
-One-time setup (already done here):
-1. In Premiere: *Edit > Preferences > Plugins > Enable developer mode*, then restart Premiere.
-2. The first `uxp service start` writes `C:\Program Files\Common Files\Adobe\UXP\Developer\settings.json` (`{"developer": true}`) through a UAC prompt.
-3. On a fresh clone, run **`setup.cmd`** once. It installs the server and the CLI, then unpacks the CLI's native Vulcan helper, which `--ignore-scripts` would otherwise skip.
+## ✨ Why
 
-Each Premiere session:
-1. Start Premiere, then double-click **`load-plugin.cmd`**. It starts the devtools service on :14001 if needed and loads the panel. If it reports it can't load, restart Premiere once with the service already running. Premiere looks for the service at startup.
-2. If the panel doesn't appear, open *Window > UXP Plugins > Premiere Bridge*.
+Editing in Premiere through computer use means a screenshot for every look and a click for every action. That's slow, it costs tokens, and it's fragile: drags miss, focus gets stolen, and typing into file dialogs gets garbled. Premiere Bridge replaces all of that with direct API calls:
 
-Dev-loaded plugins don't survive a Premiere restart, so run the script again each session. After you edit plugin code, run `uxp plugin reload` from `plugin/`; `uxp plugin unload` and then `load` are needed for manifest changes.
+| | Screenshots + clicks | Premiere Bridge |
+|---|---|---|
+| Read the timeline | Screenshot, then squint at it | `get_timeline` returns **~1 KB of JSON** in **~10 ms** |
+| Keyframe Scale 100 → 89 → 89 → 100 | ~10 clicks across panels | **1 call** |
+| Import a PNG sequence | File dialog and typing | **1 call**, folder path in |
+| Replace Footage | Right-click menu and dialog | **1 call** |
+| Export | Export mode, preset menu, path | **1 call**, waits for the render |
 
-### Option B: UXP Developer Tool (machines with Creative Cloud)
-1. Install **UXP Developer Tool** from the Creative Cloud app.
-2. Turn on developer mode as in Option A.
-3. In UDT, choose *Add Plugin*, pick `plugin/manifest.json`, then *••• > Load*.
+Every value is exact: timecodes, Scale, Position, Volume in dB, and keyframes. Nothing is guessed from pixels.
 
-What did **not** work here: registering the plugin by hand in `%APPDATA%\Adobe\UXP\PluginsInfo\v1\PPRO.json`. Premiere gets that list from Adobe's installer service, not from the file. *Window > UXP Plugins > Manage Plugins* does nothing without Creative Cloud.
+---
 
-### Permissions the manifest asks for
-- `network: "all"`: the panel only ever dials `ws://127.0.0.1:<port>`. Premiere 26.5 rejected every narrower form I tried (`ws://127.0.0.1:*`, `ws://127.0.0.1:47823`, `ws://127.0.0.1:47823/`, bare `127.0.0.1`) with "Permission denied … Manifest entry not found".
-- `localFileSystem: fullAccess`: import, replace and export with absolute paths.
-- `allowCodeGenerationFromStrings`: needed only for the `run_js` escape hatch.
+## 🚀 Quick start
 
-## 2. Register the MCP server in Claude Code
+> **Requirements:** Windows · Premiere Pro **25.6+** (tested on **26.5.1**) · Node **18+** · Git Bash or any shell
 
-Install the dependencies once:
+**1. Clone and install**
 ```bash
-cd C:/Users/Tharun/Desktop/SATVIK/premiere-bridge/server && npm install
+git clone https://github.com/satvik8954/pr_mcp.git
 ```
-
-Register it for your user (all projects):
 ```bash
-claude mcp add premiere-bridge --scope user -- node C:/Users/Tharun/Desktop/SATVIK/premiere-bridge/server/index.js
+cd pr_mcp && cmd //c setup.cmd
 ```
+`setup.cmd` installs the MCP server and Adobe's UXP devtools CLI, then unpacks the CLI's native helper.
 
-Or add it to a project's `.mcp.json`:
+**2. Turn on UXP developer mode (once)**
+
+In Premiere, go to **Edit → Preferences → Plugins → ☑ Enable developer mode**, then restart Premiere.
+The first time the devtools service starts, Windows asks for admin (UAC) once, to write `Common Files\Adobe\UXP\Developer\settings.json`.
+
+**3. Register the MCP server with Claude Code**
+```bash
+claude mcp add premiere-bridge --scope user -- node C:/path/to/pr_mcp/server/index.js
+```
+<details>
+<summary>…or use a project <code>.mcp.json</code></summary>
+
 ```json
 {
   "mcpServers": {
     "premiere-bridge": {
       "command": "node",
-      "args": ["C:/Users/Tharun/Desktop/SATVIK/premiere-bridge/server/index.js"]
+      "args": ["C:/path/to/pr_mcp/server/index.js"]
     }
   }
 }
 ```
-Restart Claude Code (or run `/mcp`) so the tools appear as `mcp__premiere-bridge__*`.
+</details>
 
-Environment variables:
-- `PREMIERE_BRIDGE_PORT` (default `47823`): if you change it, set the same port in the panel.
-- `PREMIERE_BRIDGE_PRESET_DIRS`: extra `;`-separated folders to search for `.epr` presets.
-- `PREMIERE_BRIDGE_HTTP=47824`: also serve `POST http://127.0.0.1:47824/tool/<name>` for curl testing.
+**4. Each editing session**
 
-Only one server can own the port at a time. A second Claude session's server reports `port 47823 already in use` from `bridge_status`, and the others keep working.
+Start Premiere, then double-click **`load-plugin.cmd`**. The **Premiere Bridge** panel appears and shows 🟢 **Connected :47823** once Claude Code is running. Then ask Claude:
 
-## 3. First-run test
+> *"ping premiere"*, then *"show me the timeline"*
 
-1. Start Premiere, run `load-plugin.cmd`, and check that the panel shows **Connected :47823**. A server must be running, either Claude Code with the MCP registered or `test-client.js`, which starts one.
-2. Use the scratch project in `scratch/`. Don't test on a real reel. `scratch/make_media.py` regenerates the test media: a 720x1280 PNG sequence in two colours, a still and a WAV.
-3. From Git Bash, without Claude:
-   ```bash
-   cd C:/Users/Tharun/Desktop/SATVIK/premiere-bridge/server && node test-client.js ping
-   ```
-   ```bash
-   node test-client.js get_timeline '{"skip_empty":true}'
-   ```
-4. In Claude: "ping premiere", then "get_timeline".
+> [!TIP]
+> No Creative Cloud app? No problem. That's exactly the setup `load-plugin.cmd` was built for. It uses Adobe's command-line devtools instead of UXP Developer Tool.
 
-The 2026-10-18 run on `scratch/bridge-scratch.prproj` passed all of these:
-- `ping` (2 ms).
-- `create_sequence` from `reel_lhw.sqpreset`.
-- `import_files` for a still, a WAV and a PNG sequence folder.
-- `place_clip` on V1, V2 and A2.
-- `set_keyframes` with Scale 100→89→89→100 bezier; values read back as 100 / 94.5 / 89 / 89 / 94.5 / 100.
-- `set_audio_level` to −6 and back to 0, `set_track_visibility`, `mute`, `move_playhead`.
-- `replace_footage` from folder to folder, with 30 fps reinterpretation.
-- `set_param` for Position.
-- `export_sequence` (2.4 s for 5 s of 1080x1920).
+---
 
-All of these also passed over MCP stdio through `test-client.js`.
+## 🧰 Tools
 
-## Tools
+Every tool returns a single line of compact JSON, and errors come back as `{"ok":false,"error":"…"}` with a hint.
 
-| Tool | Args | Notes |
-|---|---|---|
-| `ping` | – | Host version, project, sequence, round-trip ms |
-| `bridge_status` | – | Works without Premiere: port, listening, plugin connected |
-| `get_timeline` | `effects` none/basic/all, `tracks`, `skip_empty` | Clips with `ref` (`V1:0`), start/end/in/out timecode, `fx.Motion.Scale`, `fx.Volume.Level_dB`, keyframes as `{keys:[[tc,v],…]}` |
-| `list_project_items` | `filter`, `bin` | Bin paths and media paths |
-| `list_sequences` / `set_active_sequence` / `create_sequence` | | `create_sequence` can take a `.sqpreset` (e.g. `Documents\Adobe\Premiere Pro\26.0\Profile-Tharun\Settings\Custom\reel_lhw.sqpreset`) |
-| `import_files` | `paths`, `image_sequence`, `fps`, `bin` | With `image_sequence`, a **folder** is fine: the first frame is picked and imported as numbered stills. Sequences are reinterpreted at `fps`, default **30** (Premiere would use 29.97) |
-| `place_clip` | `project_item`, `track` ("V2"/"A2"), `time`, `audio_track`, `mode` | Overwrite by default. Returns the new clip ref |
-| `replace_footage` | `project_item`, `new_path`, `image_sequence`, `fps` | Replace Footage. A folder means its first frame; the clip keeps its timeline length. Re-applies 30 fps for sequences. Not undoable (Premiere API) |
-| `set_keyframes` | `clip`, `component` ("Motion"), `param` ("Scale"), `keyframes` [[tc, value]…], `interpolation` linear/bezier/hold, `time_base`, `replace` | Sequence timecode by default. Replaces the existing keys on that param. Volume Level values are in dB |
-| `set_param` | `clip`, `component`, `param`, `value` | Static value. Arrays such as Position `[x,y]` become PointF |
-| `set_audio_level` | `clip`, `db` | Volume > Level. Premiere stores Level on an internal scale (0 dB = 0.1778); the bridge converts to and from dB |
-| `set_track_visibility` | `track`, `visible` | Eye toggle on V/C tracks (hide captions: `C1`, false) |
-| `mute` | `track`, `on` | Audio track mute |
-| `move_playhead` | `time` | |
-| `export_sequence` | `output_path`, `preset_name`, `queue`, `work_area` | Waits for the render. See presets below |
-| `list_export_presets` | `include_system` | `.epr` files found on disk |
-| `run_js` | `code` | Async JS inside the plugin with `ppro`, `uxp`, `api` in scope. Use it for anything not covered above |
+### 📖 Read
+| Tool | What it does |
+|---|---|
+| `ping` | Host version, active project and sequence, round-trip ms |
+| `bridge_status` | Port, listener, plugin connection. Works even without Premiere |
+| `get_timeline` | Tracks → clips with `ref`, start / end / in / out timecode, mute state, and **effect values**: `Motion.Scale`, `Position`, `Opacity`, `Volume.Level_dB`, keyframes as `[[tc, value], …]`. Options: `effects` = `none` / `basic` / `all`, `tracks`, `skip_empty` |
+| `list_project_items` | Bins, clips, media paths, interpreted fps |
+| `list_sequences` | All sequences and which is active |
+| `list_export_presets` | `.epr` presets found on disk |
 
-Times accept `"00:00:01:15"`, `"45f"`, `1.5` (seconds) or `"1.5s"`. Clip refs accept `"V1:0"` (track:index, sorted by start), `"V1@00:00:03:00"` (the clip under that time) or the clip name.
+### ✂️ Edit
+| Tool | What it does |
+|---|---|
+| `import_files` | Import files. With `image_sequence: true`, pass a **folder** and it imports as numbered stills, interpreted at **30 fps** by default (`fps` to change) |
+| `place_clip` | Put a project item on `V2`, `A2`, … at a time. Overwrite or insert. Returns the new clip ref |
+| `replace_footage` | Replace Footage, folder to folder for sequences. The clip keeps its timeline length |
+| `set_keyframes` | Keyframe any effect param: `[[tc, value], …]`, `linear` / `bezier` / `hold` |
+| `set_param` | Set a static value (Scale, Opacity, Position `[x, y]`, …) |
+| `set_audio_level` | Clip Volume in **dB** |
+| `set_track_visibility` | Track eye toggle, including caption tracks (`C1`) |
+| `mute` | Track mute |
+| `move_playhead` | Jump the playhead |
+| `create_sequence` / `set_active_sequence` | Sequences, optionally from a `.sqpreset` |
 
-### Typical LHW reel calls
-```
-import_files {"paths":["D:/LHW/overlay_v3"],"image_sequence":true}
-place_clip   {"project_item":"overlay_v3_0000.png","track":"V2","time":"00:00:00:00"}
-replace_footage {"project_item":"overlay_v3_0000.png","new_path":"D:/LHW/overlay_v4","image_sequence":true}
-set_keyframes {"clip":"V1:0","component":"Motion","param":"Scale","keyframes":[["00:00:00:00",100],["00:00:00:20",89],["00:00:04:00",89],["00:00:04:20",100]],"interpolation":"bezier"}
-import_files {"paths":["D:/LHW/music_bed.wav"]}
-place_clip   {"project_item":"music_bed.wav","track":"A2","time":0}
-set_audio_level {"clip":"A2:0","db":0}
+### 📤 Output and escape hatch
+| Tool | What it does |
+|---|---|
+| `export_sequence` | Render to a file and **wait for completion**. Returns size and seconds |
+| `run_js` | Run async JS inside Premiere with `ppro` (the `premierepro` API) and helpers in scope, for anything not covered above |
+
+**Conventions**
+
+- **Time:** `"00:00:01:15"` · `"45f"` · `1.5` · `"1.5s"`
+- **Clip refs:** `"V1:0"` (track : index by start time) · `"V1@00:00:03:00"` (the clip under that time) · `"clip name"`
+- **Tracks:** `V1…`, `A1…`, `C1…` (captions)
+
+---
+
+## 🎞 Example: reel workflow
+
+A full overlay + music + export pass, one call per line:
+
+```jsonc
+import_files      {"paths":["D:/reels/overlay_v3"],"image_sequence":true}
+place_clip        {"project_item":"overlay_v3_0000.png","track":"V2","time":"00:00:00:00"}
+set_keyframes     {"clip":"V1:0","component":"Motion","param":"Scale",
+                   "keyframes":[["00:00:00:00",100],["00:00:00:20",89],["00:00:04:00",89],["00:00:04:20",100]],
+                   "interpolation":"bezier"}
+import_files      {"paths":["D:/reels/music_bed.wav"]}
+place_clip        {"project_item":"music_bed.wav","track":"A2","time":0}
+set_audio_level   {"clip":"A2:0","db":0}
 set_track_visibility {"track":"C1","visible":false}
-export_sequence {"output_path":"D:/LHW/exports/reel_rough.mp4"}
+replace_footage   {"project_item":"overlay_v3_0000.png","new_path":"D:/reels/overlay_v4","image_sequence":true}
+export_sequence   {"output_path":"D:/reels/exports/reel_rough.mp4","preset_name":"my rough preset"}
 ```
 
-### Export presets
-UXP's `exportSequence` **requires** an `.epr` file. Passing no preset or an empty string fails with "Illegal Parameter type" / "Invalid parameter". `Custom (H.264 - sept25 - rough)` is not saved as an `.epr` anywhere on this laptop; "Custom (…)" is how Export mode labels unsaved settings. So:
-- `preset_name: "Custom (H.264 - sept25 - rough)"` (or any `Custom…` label) uses `%APPDATA%\Adobe\Premiere Pro\26.0\Placeholder Preset.epr`. That file is Premiere's copy of the **last** Export-mode settings, so it matches only if Export mode was last used with those settings. The result includes a `note` saying so.
-- **Recommended:** in Export mode, pick those settings, open the preset menu, choose *Save Preset*, and name it `sept25 - rough`. Then `preset_name: "sept25 - rough"` is exact and stable (`list_export_presets` shows it).
-- With no `preset_name`, the bridge uses Premiere's bundled *H264 Match Source - High bitrate*.
+<details>
+<summary><b>What <code>get_timeline</code> returns</b> (real output from the test sequence)</summary>
 
-## Does it need CEP/ExtendScript?
-No, for the listed operations. Premiere 26.5's UXP API (`@adobe/premierepro` 26.5 types) covers all of them:
-- `Project.importFiles(paths, suppressUI, bin, asNumberedStills)`
-- `SequenceEditor.createOverwriteItemAction` / `createInsertProjectItemAction`
-- `ClipProjectItem.changeMediaFilePath`
-- `ComponentParam.createAddKeyframeAction` / `createSetInterpolationAtKeyframeAction` / `createSetValueAction`
-- `VideoTrack` / `AudioTrack` / `CaptionTrack.setMute`
-- `Sequence.setPlayerPosition`
-- `EncoderManager.exportSequence`
+```json
+{"project":"bridge-scratch.prproj","sequence":"bridge-scratch-seq","fps":30,"size":[1080,1920],
+ "end":"00:00:05:00","playhead":"00:00:02:15","tracks":[
+  {"id":"V1","name":"Video 1","muted":false,"clips":[{"ref":"V1:0","name":"base.png",
+    "start":"00:00:00:00","end":"00:00:05:00","in":"00:59:59:29","out":"01:00:04:29",
+    "fx":{"Opacity":{"Opacity":100,"Blend Mode":0},
+          "Motion":{"Position":[0.5,0.5],
+                    "Scale":{"keys":[["00:00:00:00",100],["00:00:00:20",89],["00:00:04:00",89],["00:00:04:20",100]]},
+                    "Scale Width":100,"Rotation":0,"Anchor Point":[0.5,0.5]}}}]},
+  {"id":"V2","name":"Video 2","muted":false,"clips":[{"ref":"V2:0","name":"overlay_0000.png",
+    "start":"00:00:00:00","end":"00:00:03:00","in":"00:00:00:00","out":"00:00:03:00",
+    "fx":{"Opacity":{"Opacity":100,"Blend Mode":0},"Motion":{"Position":[0.5,0.4],"Scale":100}}}]},
+  {"id":"A2","name":"Audio 2","muted":false,"clips":[{"ref":"A2:0","name":"bed.wav",
+    "start":"00:00:00:00","end":"00:00:05:00","in":"00:00:00:00","out":"00:00:05:00",
+    "fx":{"Volume":{"Level_dB":0},"_other":["Channel Volume"]}}]}]}
+```
+</details>
 
-All of these were exercised live on 26.5.1, so no fallback was built. If a future Premiere update breaks UXP loading, a CEP fallback is ready to go: this machine has `PlayerDebugMode=1` for CSXS 9–12 and a working CEP panel (`pr_auto_captions`). A CEP panel could speak the same WebSocket protocol, with ExtendScript doing the work (`importFiles(..., importAsNumberedStills)`, `overwriteClip`, `changeMediaPath`, `addKey/setValueAtKey`, `setMute`, `exportAsMediaDirect`). Adobe is retiring CEP, though.
+---
 
-Gaps to know about:
-- **Per-session load.** Without Creative Cloud the plugin is dev-loaded, so run `load-plugin.cmd` after each Premiere start.
-- **Undo.** `replace_footage` and track mute/visibility are not undoable in the API. Everything else is one undo step per call, labelled "Bridge: …".
-- **Saving.** The bridge never saves the project. Save yourself with Ctrl+S. The only path to `saveAs` is `run_js`, so don't use it on a real reel.
+## 🔧 How it works
 
-## Troubleshooting
-- `Premiere plugin not connected`: the panel isn't open, or it is on a different port. The panel retries every 2 s. Use *Reconnect* after changing the port.
-- `port 47823 already in use`: another Claude session owns the bridge. Close it or set `PREMIERE_BRIDGE_PORT`.
-- `param 'X' not found; have: …` / `component 'X' not found; have: …`: the error lists the real display names. In a non-English Premiere UI the names are localised.
-- `Illegal Parameter type` from a Premiere call usually means an `undefined` argument; the UXP API wants real objects (for example the root bin rather than no bin).
-- The panel shows the last commands and their timings. For a JS console, run `uxp plugin debug` from `plugin/`, or use UDT's *••• > Debug*.
-- When calling the debug HTTP endpoint from PowerShell, its quoting mangles JSON. Use Git Bash with `-d @file.json`.
+```mermaid
+flowchart LR
+    C["🤖 Claude Code<br/>(MCP client)"] -- "stdio · MCP" --> S["🟩 server/index.js<br/>Node MCP server"]
+    S -- "WebSocket<br/>127.0.0.1:47823" --> P["🎬 plugin/<br/>UXP panel"]
+    P -- "premierepro API" --> PR[("Premiere Pro<br/>project · sequence")]
+    L["load-plugin.cmd"] -. "uxp devtools<br/>:14001" .-> P
+```
+
+- **`server/`** is the MCP server. It hosts the WebSocket, validates tool input, and handles filesystem chores Node is better at: resolving image-sequence folders to their first frame and finding `.epr` presets.
+- **`plugin/`** is a UXP panel that **connects out** to the server, retrying every 2 s, and runs each command against the active project and sequence. Edits are wrapped in undoable transactions labelled `Bridge: …`.
+- **Protocol:** `{id, cmd, args}` → `{id, ok, result | error}`, plus a `hello` on connect.
+
+<details>
+<summary><b>📁 Project layout</b></summary>
+
+```
+pr_mcp/
+├── plugin/              UXP panel: manifest.json · index.html · main.js (socket) · commands.js (handlers)
+├── server/              MCP server: index.js · test-client.js (stdio smoke test)
+├── tools/uxp-cli/       Adobe's @adobe/uxp-devtools-cli (installed by setup.cmd)
+├── scratch/make_media.py  generates throwaway test media
+├── setup.cmd            one-time install
+└── load-plugin.cmd      load the panel into a running Premiere
+```
+</details>
+
+<details>
+<summary><b>⚙️ Configuration</b></summary>
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `PREMIERE_BRIDGE_PORT` | `47823` | WebSocket port. Set the same port in the panel |
+| `PREMIERE_BRIDGE_PRESET_DIRS` | – | Extra `;`-separated folders to search for `.epr` presets |
+| `PREMIERE_BRIDGE_HTTP` | off | e.g. `47824` serves `POST /tool/<name>` for curl testing. Run with `--no-stdio` to use it standalone |
+
+Only one server can own the port at a time. A second Claude session reports `port 47823 already in use` via `bridge_status`.
+</details>
+
+<details>
+<summary><b>🔌 Loading the plugin: options and what didn't work</b></summary>
+
+**Without Creative Cloud (default):** `load-plugin.cmd` starts `uxp service start` on `:14001` and runs `uxp plugin load`. Premiere (with developer mode on) discovers the service over Adobe's Vulcan IPC. Dev-loaded plugins don't survive a restart, so run the script each session. If it can't load, restart Premiere once while the service is running.
+
+**With Creative Cloud:** install **UXP Developer Tool**, then *Add Plugin* → `plugin/manifest.json` → *Load*.
+
+**While developing:** run `uxp plugin reload` from `plugin/`. Manifest changes need `unload`, then `load`.
+
+**Didn't work:** hand-registering in `%APPDATA%\Adobe\UXP\PluginsInfo\v1\PPRO.json`, because Premiere reads that list from Adobe's installer service. *Window → UXP Plugins → Manage Plugins* does nothing without Creative Cloud either.
+
+**Manifest permissions:**
+- `network: "all"`: the panel only ever dials `ws://127.0.0.1`. Premiere 26.5 rejects every narrower form tried (`ws://127.0.0.1:*`, `:47823`, `:47823/`, bare host).
+- `localFileSystem: fullAccess`: absolute paths for import, replace and export.
+- `allowCodeGenerationFromStrings`: needed only by `run_js`.
+</details>
+
+<details>
+<summary><b>📦 Export presets</b></summary>
+
+UXP's `exportSequence` **requires** an `.epr` file. Without one, Premiere fails with *Illegal Parameter type*.
+
+- `preset_name: "my preset"` matches a saved preset by file name or internal name (`list_export_presets`).
+- `preset_name: "Custom (…)"` falls back to Premiere's `Placeholder Preset.epr`, which holds the **last-used** Export-mode settings. The result carries a `note` saying so.
+- **No `preset_name`** uses Premiere's bundled *H264 Match Source - High bitrate*.
+
+💡 For exact, repeatable exports, save your settings once in Export mode (preset menu → **Save Preset**) and call them by name.
+</details>
+
+<details>
+<summary><b>🧪 Verified behaviour (Premiere 26.5.1, scratch project)</b></summary>
+
+| Tool | Result |
+|---|---|
+| `ping` | ✅ 2–4 ms round trip |
+| `get_timeline` | ✅ ~11 ms, full effect values |
+| `create_sequence` (`.sqpreset`) | ✅ |
+| `import_files` (still, WAV, PNG-sequence folder) | ✅ Sequence reinterpreted at 30 fps |
+| `place_clip` (V1, V2, A2) | ✅ Correct refs and lengths |
+| `set_keyframes` (Scale 100→89→89→100, bezier) | ✅ Read back 100 / 94.5 / 89 / 89 / 94.5 / 100 |
+| `set_audio_level`, `set_track_visibility`, `mute`, `move_playhead` | ✅ |
+| `replace_footage` (folder → folder) | ✅ Length kept |
+| `set_param` (Position) | ✅ |
+| `export_sequence` | ✅ 5 s of 1080×1920 in 2.4 s |
+
+All of these were run over real MCP stdio with `server/test-client.js`.
+</details>
+
+<details>
+<summary><b>🧩 UXP vs CEP/ExtendScript</b></summary>
+
+Everything here runs on the UXP `premierepro` API (types: `@adobe/premierepro` 26.5):
+- `importFiles(…, asNumberedStills)` and `createOverwriteItemAction` / `createInsertProjectItemAction`
+- `changeMediaFilePath` and `createSetFootageInterpretationAction`
+- `createAddKeyframeAction` / `createSetInterpolationAtKeyframeAction` / `createSetValueAction`
+- `setMute` · `setPlayerPosition` · `EncoderManager.exportSequence`
+
+**No CEP fallback is needed.** If a future Premiere update breaks UXP loading, a CEP panel could speak the same WebSocket protocol, using ExtendScript (`overwriteClip`, `changeMediaPath`, `addKey`, `exportAsMediaDirect`, …). Adobe is retiring CEP, though.
+
+**API quirks the bridge handles for you:**
+- Volume `Level` is stored on an internal scale where 0 dB = 0.1778, so dB = 20·log10(v) + 15.
+- `PointF` values stringify as `"x,y"`.
+- Still sequences import at 29.97 fps.
+- `undefined` arguments throw *Illegal Parameter type*.
+</details>
+
+---
+
+## 🛡 Safety
+
+- 💾 **Never saves your project.** You save with Ctrl+S. Test on a scratch project, not a live edit.
+- ↩️ Edits are **undoable** (one undo step per call), except `replace_footage` and track mute/visibility, which the API doesn't make undoable.
+- 🔒 The WebSocket binds to **127.0.0.1** only.
+- ⚠️ `run_js` can do anything the Premiere API can. Treat it like a console.
+
+---
+
+## 🩺 Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `Premiere plugin not connected` | Run `load-plugin.cmd` and make sure the panel is open (*Window → UXP Plugins → Premiere Bridge*) and on the same port |
+| `port 47823 already in use` | Another session owns the bridge. Close it or set `PREMIERE_BRIDGE_PORT` |
+| `load-plugin.cmd` can't load | Restart Premiere with the devtools service already running, and check that developer mode is on |
+| `param 'X' not found; have: …` | The error lists the real names. They're localised in non-English Premiere |
+| `Illegal Parameter type` | An `undefined` argument reached the API. Please open an issue with the call |
+| JSON mangled in curl | PowerShell eats quotes. Use Git Bash with `-d @body.json` |
+
+For a JS console inside the panel, run `uxp plugin debug` from `plugin/`.
+
+---
+
+<div align="center">
+<sub>Built for fast, repeatable Instagram reel edits in Premiere Pro 2026.</sub>
+</div>
