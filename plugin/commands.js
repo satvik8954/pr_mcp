@@ -974,6 +974,218 @@ async function setClipEnabled(args) {
   return { ok: true, clip: clip.ref, enabled: !(await clip.item.isDisabled()) };
 }
 
+// ---------- split ----------
+
+const N = async (p) => Number((await p).ticks);
+const T = (n) => ppro.TickTime.createWithTicks(String(n));
+
+// Audio clips that look like the linked partner of a video clip (same project
+// item, same timeline range). 26.5 exposes no link query.
+async function linkedPartners(c, clip) {
+  const out = [];
+  let pid;
+  try { pid = (await clip.item.getProjectItem()).getId(); } catch (e) { return out; }
+  const start = await N(clip.item.getStartTime());
+  const end = await N(clip.item.getEndTime());
+  for (const t of await allTracks(c.seq)) {
+    if (t.kind === "C" || t.ref === clip.ref.split(":")[0]) continue;
+    const clips = await clipsOf(t.track);
+    for (let i = 0; i < clips.length; i++) {
+      let id;
+      try { id = (await clips[i].getProjectItem()).getId(); } catch (e) { continue; }
+      if (id === pid && (await N(clips[i].getStartTime())) === start && (await N(clips[i].getEndTime())) === end) {
+        out.push({ item: clips[i], ref: t.ref + ":" + i, kind: t.kind });
+      }
+    }
+  }
+  return out;
+}
+
+// No razor before Premiere 27.1, so: clone the clip to empty space past the
+// end of its track (keeps effects and keyframes), then in one transaction
+// trim the original's tail to the cut, trim the copy's head to the cut and
+// slide the copy back into the gap.
+async function splitOne(c, clip, at) {
+  const it = clip.item;
+  const start = await N(it.getStartTime());
+  const end = await N(it.getEndTime());
+  if (at <= start || at >= end) throw new Error(clip.ref + ": cut point must be inside the clip (" + ticksToTc(start, c) + "–" + ticksToTc(end, c) + ")");
+  const trackRef = clip.ref.split(":")[0];
+  const { track } = await getTrack(c.seq, trackRef);
+  let last = 0;
+  for (const x of await clipsOf(track)) last = Math.max(last, await N(x.getEndTime()));
+  const D = last - start + c.tpf * Math.round(c.fps); // copy lands 1 s clear of the track's last clip
+  const editor = ppro.SequenceEditor.getEditor(c.seq);
+  transact(c.project, "Bridge: split (copy)", () => editor.createCloneTrackItemAction(it, T(D), 0, 0, clip.kind === "V", false));
+  let copy = null;
+  for (const x of await clipsOf(track)) if ((await N(x.getStartTime())) === start + D) copy = x;
+  if (!copy) throw new Error(clip.ref + ": the copy did not appear; nothing was cut");
+  transact(c.project, "Bridge: split", () => [
+    it.createSetEndAction(T(at)),
+    copy.createSetStartAction(T(at + D)),
+    copy.createMoveAction(T(-D)),
+  ]);
+  const clips = await clipsOf(track);
+  const halves = [];
+  for (let i = 0; i < clips.length; i++) {
+    const s = await N(clips[i].getStartTime());
+    if (s === start || s === at) halves.push(await describeClip(c, clips[i], trackRef + ":" + i));
+  }
+  if (halves.length !== 2 || halves[0].end !== ticksToTc(at, c)) throw new Error(clip.ref + ": split read-back is wrong: " + JSON.stringify(halves));
+  return halves;
+}
+
+async function splitClip(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const at = ticksOf(c, args.at);
+  const partners = args.linked === false || clip.kind !== "V" ? [] : await linkedPartners(c, clip);
+  const results = [await splitOne(c, clip, at)];
+  // Partner refs shift once clips are added, so resolve them again by time.
+  for (const p of partners) results.push(await splitOne(c, await resolveClip(c, p.ref.split(":")[0] + "@" + ticksToTc(at - c.tpf, c)), at));
+  return { ok: true, at: ticksToTc(at, c), pieces: results };
+}
+
+// ---------- markers ----------
+
+const MARKER_TYPES = { comment: "MARKER_TYPE_COMMENT", chapter: "MARKER_TYPE_CHAPTER", weblink: "MARKER_TYPE_WEBLINK" };
+
+function describeMarker(m, c) {
+  const d = { name: m.getName(), time: tc(m.getStart(), c), type: m.getType(), color: m.getColorIndex() };
+  const dur = Number(m.getDuration().ticks);
+  if (dur > 0) d.duration = ticksToTc(dur, c);
+  const note = m.getComments();
+  if (note) d.comment = note;
+  return d;
+}
+
+async function listMarkers() {
+  const c = await ctx();
+  const markers = (await ppro.Markers.getMarkers(c.seq)).getMarkers() || [];
+  const out = markers.map((m) => describeMarker(m, c));
+  out.sort((a, b) => parseFrames(a.time, c) - parseFrames(b.time, c));
+  return { sequence: c.seq.name, markers: out };
+}
+
+async function addMarker(args) {
+  const c = await ctx();
+  const owner = await ppro.Markers.getMarkers(c.seq);
+  const at = toTickTime(args.time, c);
+  const dur = args.duration === undefined ? ppro.TickTime.TIME_ZERO : toTickTime(args.duration, c);
+  const type = ppro.Marker[MARKER_TYPES[args.type || "comment"]];
+  const name = args.name || "Marker";
+  transact(c.project, "Bridge: add marker", () => owner.createAddMarkerAction(name, type, at, dur, args.comment || ""));
+  const fresh = await ppro.Markers.getMarkers(c.seq);
+  const added = (fresh.getMarkers() || []).find((m) => Number(m.getStart().ticks) === Number(at.ticks) && m.getName() === name);
+  if (!added) throw new Error("marker did not appear");
+  if (args.color !== undefined) transact(c.project, "Bridge: marker colour", () => added.createSetColorByIndexAction(Number(args.color)));
+  return { ok: true, marker: describeMarker(added, c) };
+}
+
+async function removeMarkers(args) {
+  const c = await ctx();
+  const owner = await ppro.Markers.getMarkers(c.seq);
+  const all = owner.getMarkers() || [];
+  const at = args.time !== undefined ? parseFrames(args.time, c) * c.tpf : null;
+  const hit = all.filter((m) => args.all || (at !== null && Number(m.getStart().ticks) === at) || (args.name && m.getName() === args.name));
+  if (!hit.length) throw new Error("no matching markers (give time, name or all=true)");
+  transact(c.project, "Bridge: remove markers", () => hit.map((m) => owner.createRemoveMarkerAction(m)));
+  return { ok: true, removed: hit.length };
+}
+
+// ---------- report / motion / settings ----------
+
+// Raw data for the server-side pre-export check: frames, not timecode.
+async function sequenceReport() {
+  const c = await ctx();
+  const f = (t) => Math.round(Number(t.ticks) / c.tpf);
+  const out = { sequence: c.seq.name, fps: round(c.fps), end: f(await c.seq.getEndTime()), tracks: [] };
+  for (const t of await allTracks(c.seq)) {
+    const tr = { id: t.ref, clips: [] };
+    try { tr.muted = await t.track.isMuted(); } catch (e) { /* ignore */ }
+    const clips = await clipsOf(t.track);
+    for (let i = 0; i < clips.length; i++) {
+      const it = clips[i];
+      const cl = { ref: t.ref + ":" + i, name: await it.getName(), start: f(await it.getStartTime()), end: f(await it.getEndTime()) };
+      try { if (await it.isDisabled()) cl.disabled = true; } catch (e) { /* ignore */ }
+      try { const m = await ppro.ClipProjectItem.cast(await it.getProjectItem()).getMediaFilePath(); if (m) cl.media = m; } catch (e) { /* graphics, captions */ }
+      tr.clips.push(cl);
+    }
+    out.tracks.push(tr);
+  }
+  return out;
+}
+
+async function clipInfo(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const size = await c.seq.getFrameSize();
+  let media = null;
+  try { media = await ppro.ClipProjectItem.cast(await clip.item.getProjectItem()).getMediaFilePath(); } catch (e) { /* none */ }
+  return { clip: clip.ref, kind: clip.kind, media, sequence_size: [size.width, size.height] };
+}
+
+// Set several Motion params in one undo step: {Scale: 89, Position: [x,y], "Crop Left": 5, ...}
+async function setMotion(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const comp = await findComponent(clip.item, "Motion");
+  const params = Object.entries(args.values || {}).map(([name, value]) => ({ p: findParam(comp, name), value }));
+  transact(c.project, "Bridge: motion", () => params.flatMap(({ p, value }) => [
+    p.isTimeVarying() ? p.createSetTimeVaryingAction(false) : null,
+    p.createSetValueAction(makeValue(p, value), true),
+  ]));
+  const now = {};
+  for (const { p } of params) now[p.displayName] = await paramState(p, clip.item, c, false);
+  return { ok: true, clip: clip.ref, motion: now };
+}
+
+async function getSequenceSettings() {
+  const c = await ctx();
+  const s = await c.seq.getSettings();
+  const rect = await s.getVideoFrameRect();
+  const out = {
+    sequence: c.seq.name,
+    size: [rect.width, rect.height],
+    fps: round(s.getVideoFrameRate().value),
+    pixel_aspect: await s.getVideoPixelAspectRatio(),
+    field_type: await s.getVideoFieldType(),
+    editing_mode: await s.getEditingMode(),
+    composite_in_linear_color: await s.getCompositeInLinearColor(),
+    max_bit_depth: await s.getMaximumBitDepth(),
+    max_render_quality: await s.getMaxRenderQuality(),
+    audio_sample_rate: round((await s.getAudioSampleRate()).value),
+    duration: tc(await c.seq.getEndTime(), c),
+  };
+  try { out.graphics_white_nits = await (await c.project.getColorSettings()).getGraphicsWhiteLuminance(); } catch (e) { /* older hosts */ }
+  out.color_space = "not exposed by the 26.5 UXP API";
+  return out;
+}
+
+async function setSequenceSettings(args) {
+  const c = await ctx();
+  const s = await c.seq.getSettings();
+  const changed = [];
+  if (args.width !== undefined || args.height !== undefined) {
+    const cur = await s.getVideoFrameRect();
+    const r = ppro.RectF();
+    r.width = Number(args.width !== undefined ? args.width : cur.width);
+    r.height = Number(args.height !== undefined ? args.height : cur.height);
+    if (!(await s.setVideoFrameRect(r))) throw new Error("Premiere rejected frame size " + r.width + "x" + r.height);
+    changed.push("size");
+  }
+  if (args.fps !== undefined) {
+    if (!s.setVideoFrameRate(ppro.FrameRate.createWithValue(Number(args.fps)))) throw new Error("Premiere rejected frame rate " + args.fps);
+    changed.push("fps");
+  }
+  if (args.composite_in_linear_color !== undefined) { await s.setCompositeInLinearColor(!!args.composite_in_linear_color); changed.push("composite_in_linear_color"); }
+  if (args.max_bit_depth !== undefined) { await s.setMaximumBitDepth(!!args.max_bit_depth); changed.push("max_bit_depth"); }
+  if (args.max_render_quality !== undefined) { await s.setMaxRenderQuality(!!args.max_render_quality); changed.push("max_render_quality"); }
+  if (!changed.length) throw new Error("nothing to change (width, height, fps, composite_in_linear_color, max_bit_depth, max_render_quality)");
+  transact(c.project, "Bridge: sequence settings", () => c.seq.createSetSettingsAction(s));
+  return Object.assign({ ok: true, changed }, await getSequenceSettings());
+}
+
 // Escape hatch: run arbitrary async JS with ppro + helpers in scope.
 async function runJs(args) {
   // eslint-disable-next-line no-new-func
@@ -1014,6 +1226,15 @@ const handlers = {
   trim_clip: trimClip,
   remove_clips: removeClips,
   set_clip_enabled: setClipEnabled,
+  split_clip: splitClip,
+  list_markers: listMarkers,
+  add_marker: addMarker,
+  remove_markers: removeMarkers,
+  sequence_report: sequenceReport,
+  clip_info: clipInfo,
+  set_motion: setMotion,
+  get_sequence_settings: getSequenceSettings,
+  set_sequence_settings: setSequenceSettings,
   run_js: runJs,
 };
 api.handlers = handlers;

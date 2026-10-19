@@ -100,6 +100,9 @@ Every tool returns a single line of compact JSON, and errors come back as `{"ok"
 | `export_frame` | 🖼 Render one frame (all visible tracks) and return it **as an image** Claude can see. `time` (default: playhead), `width` (default 360), `save_to` |
 | `list_effects` | Installed video or audio effects, with display and match names. `filter`, e.g. `"blur"` |
 | `list_transitions` | Installed video transitions |
+| `check_sequence` | ✅ **Pre-export check**: gaps on the video track, clips running past the video end, expected `duration`, `music_track` coverage, duplicate caption tracks, hidden/muted tracks, disabled clips, missing media files |
+| `list_markers` | Sequence markers with time, name, comment, colour, duration |
+| `get_sequence_settings` | Frame size, fps, pixel aspect, linear-colour compositing, bit depth, sample rate, graphics white (nits) |
 
 ### ✂️ Edit
 | Tool | What it does |
@@ -114,6 +117,12 @@ Every tool returns a single line of compact JSON, and errors come back as `{"ok"
 | `mute` | Track mute |
 | `move_playhead` | Jump the playhead |
 | `create_sequence` / `set_active_sequence` | Sequences, optionally from a `.sqpreset` |
+| `split_clip` | ✂️ Cut a clip at a timecode (razor). Effects and keyframes carry over to both halves; `linked` also cuts the matching audio |
+| `fit_clip` | Fit an image into a box `[x, y, w, h]` (sequence pixels), `contain` or `cover` (crops the overflow). Size is read from the PNG/JPEG |
+| `add_marker` / `remove_markers` | Markers at a time, with name, comment, duration, type (comment/chapter) and colour |
+| `set_sequence_settings` | Frame size, fps, linear-colour compositing, bit depth. Changing fps re-snaps clips to the new frame grid |
+| `prepare_srt` | Fix an SRT **before** import: shift by `offset`, snap cues to whole frames, trim cues past `end` (or `"video"` = the end of V1). Writes a new file |
+| `batch` | Run many tool calls in one round trip, e.g. set levels on ten clips. One result per call; `stop_on_error` optional |
 | `move_clip` | Move a clip `to` a timecode or `by` an offset (`"-15f"` = earlier) |
 | `trim_clip` | Drag an edge: `start` / `end` (sequence times) or `in` / `out` (source times) |
 | `remove_clips` | Remove clips. `ripple: true` follows Premiere's Ripple Delete rules (see notes) |
@@ -272,6 +281,13 @@ UXP's `exportSequence` **requires** an `.epr` file. Without one, Premiere fails 
 | `remove_clips` | ✅ Lift and ripple; Ctrl+Z restores |
 | `insert_mogrt` | ✅ Native and AE templates, duration held, ripple guard |
 | `get_mogrt_text` / `set_mogrt_text` | ⚠️ Not available on 26.5 (no API); returns a clear error |
+| `split_clip` | ✅ Stills and audio; frame-exact cut, continuous source time; Gaussian Blur, Scale and a Scale ramp carried over correctly |
+| `check_sequence` | ✅ Caught a V1 gap, a music tail past the end, missing music coverage, duplicate caption tracks and a missing file |
+| `fit_clip` | ✅ `cover` into a 900×900 box landed on the exact pixels; `contain` filled the frame |
+| `add_marker` / `list_markers` / `remove_markers` | ✅ Comment and chapter types, colour, duration |
+| `get_sequence_settings` / `set_sequence_settings` | ✅ Size, fps and linear compositing changed and restored |
+| `prepare_srt` | ✅ Offset, 30 fps snap, last cue trimmed to the video end read from the sequence |
+| `batch` | ✅ 5 mixed calls in 0.3 s, with one bad ref reported in place |
 
 All of these were run over real MCP stdio with `server/test-client.js`.
 </details>
@@ -285,6 +301,10 @@ All of these were run over real MCP stdio with `server/test-client.js`.
 - **AE-made MOGRTs need After Effects** of the matching version to render. Without it they show *Media Offline*. Premiere-made (`.prgraphic`) templates render on their own.
 - **Trim actions move edges.** `SetStart` and `SetInPoint` both trim the head (start and in-point shift together), and `SetEnd` / `SetOutPoint` both trim the tail. `trim_clip` uses one action per edge.
 - **Some calls are async despite the typings.** `TransitionFactory.createVideoTransition()` returns a Promise; passing it unawaited silently adds nothing.
+- **No razor before 27.1.** `split_clip` clones the clip into empty space past the end of its track, trims both pieces, and slides the copy back. That's two undo steps instead of one.
+- **Captions are mostly closed to third-party plugins.** The public API can read caption tracks but can't create one, place an SRT on the timeline, or style captions. Adobe's own caption panel uses a private module (`dvascripting`) that third-party plugins can't load. `prepare_srt` fixes timing and tails in the file instead, before import.
+- **Speech to Text is in the API** (`Transcript.transcribeClipProjectItem`, `exportToJSON` with word timings), but it needs Adobe's language packs, which come through Creative Cloud.
+- **The working colour space isn't exposed.** `get_sequence_settings` shows linear-colour compositing and the project's graphics white (e.g. 203 nits, an HDR value), which are the closest related settings.
 </details>
 
 <details>

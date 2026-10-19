@@ -418,6 +418,279 @@ tool("set_clip_enabled", "Enable or disable a clip (disabled clips stay on the t
   { clip, enabled: z.boolean() },
   (a) => call("set_clip_enabled", a));
 
+tool("split_clip",
+  "Cut a clip in two at a timecode (razor). Effects and keyframes carry over to both halves. With linked=true (default) the matching audio of an A/V clip is cut too. Takes 2 undo steps per clip on Premiere 26.x.",
+  { clip, at: time, linked: z.boolean().optional() },
+  (a) => call("split_clip", a));
+
+tool("list_markers", "List the active sequence's markers.", {}, () => call("list_markers"));
+
+tool("add_marker", "Add a sequence marker at a time, with optional name, comment, duration and colour index (0-15).",
+  {
+    time,
+    name: z.string().optional(),
+    comment: z.string().optional(),
+    duration: time.optional(),
+    type: z.enum(["comment", "chapter", "weblink"]).optional(),
+    color: z.number().optional(),
+  },
+  (a) => call("add_marker", a));
+
+tool("remove_markers", "Remove sequence markers at a time, by name, or all=true.",
+  { time: time.optional(), name: z.string().optional(), all: z.boolean().optional() },
+  (a) => call("remove_markers", a));
+
+tool("get_sequence_settings", "Read the active sequence's settings: frame size, fps, pixel aspect, linear-colour compositing, bit depth, sample rate, duration.", {},
+  () => call("get_sequence_settings"));
+
+tool("set_sequence_settings",
+  "Change sequence settings: width/height, fps, composite_in_linear_color, max_bit_depth, max_render_quality. Changing fps re-snaps clip edges to the new frame grid, so a round trip (30→25→30) can shift clips by a frame. The working colour space is not exposed by Premiere 26.5's API.",
+  {
+    width: z.number().optional(),
+    height: z.number().optional(),
+    fps: z.number().optional(),
+    composite_in_linear_color: z.boolean().optional(),
+    max_bit_depth: z.boolean().optional(),
+    max_render_quality: z.boolean().optional(),
+  },
+  (a) => call("set_sequence_settings", a));
+
+// ---------- pre-export check (logic lives here so it can see the filesystem) ----------
+
+function framesTc(f, fps) {
+  const base = Math.round(fps);
+  const sign = f < 0 ? "-" : "";
+  f = Math.abs(f);
+  const pad = (n) => String(n).padStart(2, "0");
+  const s = Math.floor(f / base);
+  return sign + pad(Math.floor(s / 3600)) + ":" + pad(Math.floor(s / 60) % 60) + ":" + pad(s % 60) + ":" + pad(f % base);
+}
+
+// Uncovered ranges of [from, to) given clips sorted by start.
+function gaps(clips, from, to) {
+  const out = [];
+  let cursor = from;
+  for (const c of [...clips].sort((a, b) => a.start - b.start)) {
+    if (c.start > cursor) out.push([cursor, Math.min(c.start, to)]);
+    cursor = Math.max(cursor, c.end);
+    if (cursor >= to) break;
+  }
+  if (cursor < to) out.push([cursor, to]);
+  return out.filter(([a, b]) => b > a);
+}
+
+export function checkSequence(rep, opts = {}) {
+  const fps = rep.fps;
+  const t = (f) => framesTc(f, fps);
+  const errors = [];
+  const warnings = [];
+  const byId = Object.fromEntries(rep.tracks.map((tr) => [tr.id, tr]));
+  const videoId = (opts.video_track || "V1").toUpperCase();
+  const video = byId[videoId];
+  if (!video || !video.clips.length) {
+    errors.push(`${videoId} has no clips`);
+    return { ok: false, errors, warnings };
+  }
+  const videoEnd = Math.max(...video.clips.map((c) => c.end));
+  for (const [a, b] of gaps(video.clips, 0, videoEnd)) errors.push(`gap on ${videoId} ${t(a)}–${t(b)}`);
+
+  if (opts.duration !== undefined) {
+    const want = typeof opts.duration === "number" ? Math.round(opts.duration * fps) : null;
+    if (want !== null && want !== videoEnd) errors.push(`video runs ${t(videoEnd)}, expected ${t(want)}`);
+  }
+  if (rep.end > videoEnd) {
+    for (const tr of rep.tracks) {
+      for (const c of tr.clips) if (c.end > videoEnd) errors.push(`${c.ref} "${c.name}" runs past the video end (${t(c.end)} > ${t(videoEnd)})`);
+    }
+  }
+  if (opts.music_track) {
+    const m = byId[opts.music_track.toUpperCase()];
+    if (!m || !m.clips.length) errors.push(`no music on ${opts.music_track}`);
+    else for (const [a, b] of gaps(m.clips, 0, videoEnd)) errors.push(`music on ${opts.music_track} missing ${t(a)}–${t(b)}`);
+  }
+  const captionTracks = rep.tracks.filter((tr) => tr.id.startsWith("C") && tr.clips.length);
+  const maxCaptions = opts.max_caption_tracks ?? 1;
+  if (captionTracks.length > maxCaptions) errors.push(`${captionTracks.length} caption tracks have captions (${captionTracks.map((x) => x.id).join(", ")}); expected at most ${maxCaptions}`);
+  if (opts.caption_track) {
+    const ct = byId[opts.caption_track.toUpperCase()];
+    if (!ct || !ct.clips.length) errors.push(`no captions on ${opts.caption_track}`);
+  }
+  for (const tr of rep.tracks) {
+    if (tr.muted && tr.clips.length) warnings.push(`${tr.id} is ${tr.id.startsWith("A") ? "muted" : "hidden"} (${tr.clips.length} clips)`);
+    for (const c of tr.clips) {
+      if (c.disabled) warnings.push(`${c.ref} "${c.name}" is disabled`);
+      if (c.media && !fs.existsSync(c.media)) errors.push(`${c.ref} "${c.name}" media is missing: ${c.media}`);
+    }
+  }
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    summary: {
+      sequence: rep.sequence,
+      video_end: t(videoEnd),
+      sequence_end: t(rep.end),
+      tracks: Object.fromEntries(rep.tracks.filter((tr) => tr.clips.length).map((tr) => [tr.id, tr.clips.length])),
+    },
+  };
+}
+
+tool("check_sequence",
+  "Pre-export check of the active sequence: gaps on the video track, clips running past the video end, expected duration, music coverage, duplicate caption tracks, hidden/muted tracks, disabled clips, missing media files.",
+  {
+    duration: z.number().optional().describe("Expected video length in seconds"),
+    video_track: z.string().optional().describe('Default "V1"'),
+    music_track: z.string().optional().describe('e.g. "A2": must cover the whole video'),
+    caption_track: z.string().optional().describe('e.g. "C1": must have captions'),
+    max_caption_tracks: z.number().optional().describe("Caption tracks allowed to hold captions, default 1"),
+  },
+  async (a) => checkSequence(await call("sequence_report"), a));
+
+// ---------- fit-to-box ----------
+
+// Pixel size of a PNG or JPEG, read from the header.
+export function imageSize(file) {
+  const buf = fs.readFileSync(file);
+  if (buf.length > 24 && buf.readUInt32BE(0) === 0x89504e47) return [buf.readUInt32BE(16), buf.readUInt32BE(20)];
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i++; continue; }
+      const marker = buf[i + 1];
+      const len = buf.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) return [buf.readUInt16BE(i + 7), buf.readUInt16BE(i + 5)];
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+// Motion values that put a w×h source into box [x, y, bw, bh] (sequence pixels).
+// contain: whole image visible; cover: box filled, overflow cropped with Motion crop.
+export function fitMotion(src, seq, box, mode = "contain") {
+  const [sw, sh] = src;
+  const [x, y, bw, bh] = box;
+  const s = (mode === "cover" ? Math.max : Math.min)(bw / sw, bh / sh);
+  const values = { Scale: Math.round(s * 100 * 1000) / 1000, Position: [(x + bw / 2) / seq[0], (y + bh / 2) / seq[1]] };
+  // Always write all four crops so switching cover -> contain clears old ones.
+  const cropX = mode === "cover" ? Math.max(0, (sw * s - bw) / (sw * s) / 2) * 100 : 0;
+  const cropY = mode === "cover" ? Math.max(0, (sh * s - bh) / (sh * s) / 2) * 100 : 0;
+  Object.assign(values, { "Crop Left": cropX, "Crop Right": cropX, "Crop Top": cropY, "Crop Bottom": cropY });
+  return values;
+}
+
+tool("fit_clip",
+  "Scale and position a clip so its image fits a box [x, y, width, height] in sequence pixels. mode contain (whole image, default) or cover (fill the box, crop the overflow). Source size comes from the PNG/JPEG, or pass source_size for video. Assumes Premiere's default media scaling (100% = native pixels).",
+  {
+    clip,
+    box: z.array(z.number()).length(4).describe("[x, y, width, height] in sequence pixels"),
+    mode: z.enum(["contain", "cover"]).optional(),
+    source_size: z.array(z.number()).length(2).optional().describe("[width, height] if not a PNG/JPEG"),
+  },
+  async (a) => {
+    const info = await call("clip_info", { clip: a.clip });
+    const src = a.source_size || (info.media && imageSize(info.media));
+    if (!src) throw new Error(`can't read the image size of ${info.media || "this clip"}; pass source_size`);
+    const values = fitMotion(src, info.sequence_size, a.box, a.mode);
+    const r = await call("set_motion", { clip: a.clip, values });
+    return { ...r, source_size: src, box: a.box, mode: a.mode || "contain" };
+  });
+
+// ---------- SRT preparation (pure file work, no Premiere API needed) ----------
+
+const SRT_TIME = /(\d+):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{3})/;
+
+function srtSeconds(h, m, s, ms) {
+  return Number(h) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
+}
+
+function srtStamp(sec) {
+  const ms = Math.round(sec * 1000);
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  return `${pad(Math.floor(ms / 3600000))}:${pad(Math.floor(ms / 60000) % 60)}:${pad(Math.floor(ms / 1000) % 60)},${pad(ms % 1000, 3)}`;
+}
+
+// Shift, frame-snap and clamp SRT cues. Returns the new text plus a report.
+export function fixSrt(text, { offset = 0, end = null, fps = null } = {}) {
+  const snap = (t) => (fps ? Math.round(t * fps) / fps : t);
+  const blocks = text.replace(/\r/g, "").split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
+  const out = [];
+  let dropped = 0;
+  let clamped = 0;
+  for (const b of blocks) {
+    const lines = b.split("\n");
+    const ti = lines.findIndex((l) => SRT_TIME.test(l));
+    if (ti < 0) continue;
+    const m = lines[ti].match(SRT_TIME);
+    let a = snap(srtSeconds(m[1], m[2], m[3], m[4]) + offset);
+    let z = snap(srtSeconds(m[5], m[6], m[7], m[8]) + offset);
+    if (z <= 0 || (end !== null && a >= end)) { dropped++; continue; }
+    if (a < 0) a = 0;
+    if (end !== null && z > end) { z = end; clamped++; }
+    if (z <= a) { dropped++; continue; }
+    out.push({ a, z, text: lines.slice(ti + 1).join("\n") });
+  }
+  const srt = out.map((c, i) => `${i + 1}\n${srtStamp(c.a)} --> ${srtStamp(c.z)}\n${c.text}\n`).join("\n");
+  return {
+    srt,
+    report: { cues_in: blocks.length, cues_out: out.length, dropped, clamped, first: out[0] ? srtStamp(out[0].a) : null, last_end: out.length ? srtStamp(out[out.length - 1].z) : null },
+  };
+}
+
+tool("prepare_srt",
+  'Fix an SRT before importing it: shift by `offset` seconds, snap cue times to whole frames (`fps`, default the sequence fps), and drop or trim cues past `end` (seconds, or "video" = the end of V1 in the active sequence). Writes a new file; the original is untouched.',
+  {
+    path: z.string().describe("Source .srt"),
+    offset: z.number().optional().describe("Seconds to shift (negative = earlier)"),
+    end: z.union([z.number(), z.literal("video")]).optional(),
+    fps: z.number().optional(),
+    output_path: z.string().optional().describe("Default: <name>.fixed.srt next to the source"),
+  },
+  async (a) => {
+    const src = winPath(a.path);
+    let end = typeof a.end === "number" ? a.end : null;
+    let fps = a.fps || null;
+    if (a.end === "video" || !fps) {
+      const rep = await call("sequence_report").catch((e) => { if (a.end === "video") throw e; return null; });
+      if (rep) {
+        fps = fps || rep.fps;
+        if (a.end === "video") {
+          const v1 = rep.tracks.find((t) => t.id === "V1");
+          if (!v1 || !v1.clips.length) throw new Error("V1 is empty; can't use end=\"video\"");
+          end = Math.max(...v1.clips.map((c) => c.end)) / rep.fps;
+        }
+      }
+    }
+    const { srt, report } = fixSrt(fs.readFileSync(src, "utf8"), { offset: a.offset || 0, end, fps });
+    const out = a.output_path ? winPath(a.output_path) : src.replace(/\.srt$/i, "") + ".fixed.srt";
+    if (out === src) throw new Error("output_path must differ from the source");
+    fs.writeFileSync(out, srt, "utf8");
+    return { ok: true, output: out, offset: a.offset || 0, end, fps, ...report };
+  });
+
+// ---------- batch ----------
+
+tool("batch",
+  'Run several tool calls in one round trip, in order: {"calls":[{"tool":"set_audio_level","args":{"clip":"A2:0","db":-6}}, ...]}. Returns one result per call. stop_on_error stops at the first failure.',
+  {
+    calls: z.array(z.object({ tool: z.string(), args: z.record(z.string(), z.any()).optional() })).min(1),
+    stop_on_error: z.boolean().optional(),
+  },
+  async (a) => {
+    const results = [];
+    for (const { tool: name, args } of a.calls) {
+      const entry = registry.get(name);
+      if (!entry || name === "batch") { results.push({ tool: name, ok: false, error: "unknown tool" }); if (a.stop_on_error) break; continue; }
+      try {
+        results.push({ tool: name, ok: true, result: await entry.handler(entry.schema.parse(args || {})) });
+      } catch (e) {
+        results.push({ tool: name, ok: false, error: String(e.message || e) });
+        if (a.stop_on_error) break;
+      }
+    }
+    return { ok: results.every((r) => r.ok), results };
+  });
+
 tool("list_export_presets", "List .epr export presets found on disk (user presets first).", { include_system: z.boolean().optional() },
   async (a) => {
     const all = presetDirs().flatMap((d) => findEprFiles(d));
