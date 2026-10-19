@@ -26,6 +26,7 @@ Editing in Premiere through computer use means a screenshot for every look and a
 | | Screenshots + clicks | Premiere Bridge |
 |---|---|---|
 | Read the timeline | Screenshot, then squint at it | `get_timeline` returns **~1 KB of JSON** in **~10 ms** |
+| See the actual frame | Full-desktop screenshot | `export_frame` returns **one 360 px PNG (~6–50 KB)** of just the sequence |
 | Keyframe Scale 100 → 89 → 89 → 100 | ~10 clicks across panels | **1 call** |
 | Import a PNG sequence | File dialog and typing | **1 call**, folder path in |
 | Replace Footage | Right-click menu and dialog | **1 call** |
@@ -96,6 +97,9 @@ Every tool returns a single line of compact JSON, and errors come back as `{"ok"
 | `list_project_items` | Bins, clips, media paths, interpreted fps |
 | `list_sequences` | All sequences and which is active |
 | `list_export_presets` | `.epr` presets found on disk |
+| `export_frame` | 🖼 Render one frame (all visible tracks) and return it **as an image** Claude can see. `time` (default: playhead), `width` (default 360), `save_to` |
+| `list_effects` | Installed video or audio effects, with display and match names. `filter`, e.g. `"blur"` |
+| `list_transitions` | Installed video transitions |
 
 ### ✂️ Edit
 | Tool | What it does |
@@ -110,6 +114,14 @@ Every tool returns a single line of compact JSON, and errors come back as `{"ok"
 | `mute` | Track mute |
 | `move_playhead` | Jump the playhead |
 | `create_sequence` / `set_active_sequence` | Sequences, optionally from a `.sqpreset` |
+| `move_clip` | Move a clip `to` a timecode or `by` an offset (`"-15f"` = earlier) |
+| `trim_clip` | Drag an edge: `start` / `end` (sequence times) or `in` / `out` (source times) |
+| `remove_clips` | Remove clips. `ripple: true` follows Premiere's Ripple Delete rules (see notes) |
+| `set_clip_enabled` | Enable or disable a clip |
+| `add_effect` / `remove_effect` | Apply or remove an effect by name (`"Gaussian Blur"`, `"Lumetri Color"`). Audio clips take audio effects. Built-ins like Motion are protected |
+| `add_transition` / `remove_transition` | Cross Dissolve (default), Dip to Black, … at a clip's `start` / `end` / `both`, with `duration` |
+| `insert_mogrt` | Put a `.mogrt` on a video track with a `duration`. Refuses to push existing clips later unless `allow_ripple` |
+| `get_mogrt_text` / `set_mogrt_text` | MOGRT text fields. **Needs Premiere 27+**; 26.x has no UXP API for template text and says so |
 
 ### 📤 Output and escape hatch
 | Tool | What it does |
@@ -140,6 +152,9 @@ place_clip        {"project_item":"music_bed.wav","track":"A2","time":0}
 set_audio_level   {"clip":"A2:0","db":0}
 set_track_visibility {"track":"C1","visible":false}
 replace_footage   {"project_item":"overlay_v3_0000.png","new_path":"D:/reels/overlay_v4","image_sequence":true}
+add_transition    {"clip":"V1:2","name":"Cross Dissolve","where":"start","duration":"10f"}
+trim_clip         {"clip":"A2:0","end":"00:00:29:29"}
+export_frame      {"time":"00:00:00:20","width":360}          // Claude looks at the result
 export_sequence   {"output_path":"D:/reels/exports/reel_rough.mp4","preset_name":"my rough preset"}
 ```
 
@@ -250,8 +265,26 @@ UXP's `exportSequence` **requires** an `.epr` file. Without one, Premiere fails 
 | `replace_footage` (folder → folder) | ✅ Length kept |
 | `set_param` (Position) | ✅ |
 | `export_sequence` | ✅ 5 s of 1080×1920 in 2.4 s |
+| `export_frame` | ✅ ~1 s, 360×640 PNG returned as an MCP image |
+| `list_effects` / `add_effect` / `remove_effect` | ✅ Video (Gaussian Blur, Black & White, Lumetri) and audio (Studio Reverb) |
+| `add_transition` / `remove_transition` | ✅ Cross Dissolve, Dip to Black; checked by pixel (frame goes black inside the dip, back to normal after removal) |
+| `move_clip` / `trim_clip` / `set_clip_enabled` | ✅ Video and audio clips; one Ctrl+Z undoes each call |
+| `remove_clips` | ✅ Lift and ripple; Ctrl+Z restores |
+| `insert_mogrt` | ✅ Native and AE templates, duration held, ripple guard |
+| `get_mogrt_text` / `set_mogrt_text` | ⚠️ Not available on 26.5 (no API); returns a clear error |
 
 All of these were run over real MCP stdio with `server/test-client.js`.
+</details>
+
+<details>
+<summary><b>📝 Premiere 26.5 behaviour worth knowing</b></summary>
+
+- **Transitions are write-only to the API.** They're added and removed correctly, but 26.5 doesn't list them back, so the tools return `verify: "export_frame …"` instead of claiming a read-back.
+- **Ripple delete follows Premiere's own rules.** It closes only the gap that's empty on every sync-locked track, which can shift clips on other tracks. Example: removing the first of two 5 s clips moved both V1 and V2 left by 1:15, not 5 s.
+- **MOGRTs insert, they don't overwrite.** Premiere pushes later clips on that track right, hence the `allow_ripple` guard. Templates also reset their length while loading, so `insert_mogrt` re-applies `duration` until it holds.
+- **AE-made MOGRTs need After Effects** of the matching version to render. Without it they show *Media Offline*. Premiere-made (`.prgraphic`) templates render on their own.
+- **Trim actions move edges.** `SetStart` and `SetInPoint` both trim the head (start and in-point shift together), and `SetEnd` / `SetOutPoint` both trim the tail. `trim_clip` uses one action per edge.
+- **Some calls are async despite the typings.** `TransitionFactory.createVideoTransition()` returns a Promise; passing it unawaited silently adds nothing.
 </details>
 
 <details>
@@ -287,7 +320,8 @@ Everything here runs on the UXP `premierepro` API (types: `@adobe/premierepro` 2
 
 | Symptom | Fix |
 |---|---|
-| `Premiere plugin not connected` | Run `load-plugin.cmd` and make sure the panel is open (*Window → UXP Plugins → Premiere Bridge*) and on the same port |
+| `Premiere plugin not connected` | Run `load-plugin.cmd` and make sure the panel is open (*Window → UXP Plugins → Premiere Bridge*) and on the same port. The panel remembers the last port you connected with |
+| `Requires locked access` | A Premiere action was created outside `lockedAccess`. Inside `run_js`, build actions in the `api.transact(project, label, () => …)` callback |
 | `port 47823 already in use` | Another session owns the bridge. Close it or set `PREMIERE_BRIDGE_PORT` |
 | `load-plugin.cmd` can't load | Restart Premiere with the devtools service already running, and check that developer mode is on |
 | `param 'X' not found; have: …` | The error lists the real names. They're localised in non-English Premiere |

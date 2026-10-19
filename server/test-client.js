@@ -10,12 +10,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const [toolName = "ping", rawArgs = "{}"] = process.argv.slice(2);
 
 const client = new Client({ name: "bridge-test", version: "1.0.0" });
-await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(here, "index.js")], stderr: "inherit" }));
+// Pass the full environment so PREMIERE_BRIDGE_PORT etc. reach the server
+// (the SDK otherwise forwards only a minimal safe set).
+await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(here, "index.js")], env: { ...process.env }, stderr: "inherit" }));
 
 const { tools } = await client.listTools();
 console.log("tools:", tools.map((t) => t.name).join(", "));
 
-const text = (r) => r.content.map((c) => c.text).join("");
+const text = (r) => r.content.map((c) => (c.type === "image" ? `[image ${c.mimeType} ${Math.round((c.data.length * 3) / 4)} bytes] ` : c.text)).join("");
 for (let i = 0; i < 20; i++) {
   const st = JSON.parse(text(await client.callTool({ name: "bridge_status", arguments: {} })));
   if (st.plugin_connected || st.error) { console.log("bridge_status:", JSON.stringify(st)); break; }

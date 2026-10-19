@@ -311,6 +311,113 @@ tool("export_sequence",
     return r;
   });
 
+const FRAME_DIR = path.join(os.tmpdir(), "premiere-bridge-frames");
+
+server.registerTool("export_frame", {
+  description: "Render one frame of the active sequence (all visible tracks) and return it as an image, for visual checks without screenshots. Default: playhead, 360 px wide.",
+  inputSchema: {
+    time: time.optional().describe("Default: current playhead"),
+    width: z.number().optional().describe("Pixel width, height follows the sequence aspect. Default 360"),
+    save_to: z.string().optional().describe("Also keep the PNG at this path"),
+  },
+}, async (a) => {
+  try {
+    fs.mkdirSync(FRAME_DIR, { recursive: true });
+    const filename = `frame-${Date.now()}.png`;
+    const r = await call("export_frame", { time: a.time, width: a.width, dir: FRAME_DIR + path.sep, filename });
+    const file = path.join(FRAME_DIR, filename);
+    for (let i = 0; i < 50 && !fs.existsSync(file); i++) await new Promise((res) => setTimeout(res, 100));
+    if (!fs.existsSync(file)) throw new Error("Premiere reported " + JSON.stringify(r) + " but no PNG appeared in " + FRAME_DIR);
+    const data = fs.readFileSync(file);
+    if (a.save_to) { fs.mkdirSync(path.dirname(winPath(a.save_to)), { recursive: true }); fs.copyFileSync(file, winPath(a.save_to)); }
+    fs.unlinkSync(file);
+    return { content: [
+      { type: "image", data: data.toString("base64"), mimeType: "image/png" },
+      { type: "text", text: JSON.stringify({ ...r, bytes: data.length, saved: a.save_to ? winPath(a.save_to) : undefined }) },
+    ] };
+  } catch (e) { return fail(e); }
+});
+registry.set("export_frame", {
+  // debug HTTP: return metadata only, not the image bytes
+  schema: z.object({ time: time.optional(), width: z.number().optional(), save_to: z.string().optional() }),
+  handler: async (a) => {
+    fs.mkdirSync(FRAME_DIR, { recursive: true });
+    const filename = `frame-${Date.now()}.png`;
+    const r = await call("export_frame", { time: a.time, width: a.width, dir: FRAME_DIR + path.sep, filename });
+    const file = path.join(FRAME_DIR, filename);
+    for (let i = 0; i < 50 && !fs.existsSync(file); i++) await new Promise((res) => setTimeout(res, 100));
+    const out = a.save_to ? winPath(a.save_to) : file;
+    if (fs.existsSync(file) && a.save_to) { fs.mkdirSync(path.dirname(out), { recursive: true }); fs.renameSync(file, out); }
+    return { ...r, file: fs.existsSync(out) ? out : null, bytes: fs.existsSync(out) ? fs.statSync(out).size : 0 };
+  },
+});
+
+tool("insert_mogrt",
+  "Insert a Motion Graphics Template (.mogrt) on a video track and optionally set its duration. Premiere inserts (pushes later clips on that track right), so this refuses a track with clips at/after `time` unless allow_ripple=true; use an empty track.",
+  {
+    path: z.string().describe(".mogrt file path"),
+    track: z.string().optional().describe('Video track, default "V2"'),
+    time: time.optional().describe("Default 00:00:00:00"),
+    duration: time.optional().describe("Clip length, e.g. \"00:00:03:00\""),
+    text: z.string().optional().describe("Text for the first text field (Premiere 27+ only)"),
+    field: z.number().optional(),
+    allow_ripple: z.boolean().optional(),
+  },
+  (a) => call("insert_mogrt", { ...a, path: winPath(a.path) }));
+
+tool("get_mogrt_text", "Read a MOGRT clip's editable text fields. Needs Premiere 27+; 26.x has no UXP API for template text.", { clip },
+  (a) => call("get_mogrt_text", a));
+
+tool("set_mogrt_text", "Change a MOGRT clip's text field (0 = first), verified by read-back. Needs Premiere 27+; 26.x has no UXP API for template text.",
+  { clip, text: z.string(), field: z.number().optional() },
+  (a) => call("set_mogrt_text", a));
+
+tool("list_effects", "List installed effects (display + match names). Use a filter, e.g. \"blur\".",
+  { type: z.enum(["video", "audio"]).optional(), filter: z.string().optional(), limit: z.number().optional() },
+  (a) => call("list_effects", a));
+
+tool("add_effect", "Apply an effect to a clip by display or match name (e.g. \"Gaussian Blur\", \"Lumetri Color\"). Audio clips take audio effects.",
+  { clip, name: z.string() },
+  (a) => call("add_effect", a));
+
+tool("remove_effect", "Remove an applied effect from a clip (most recently added instance unless all=true). Built-ins like Motion cannot be removed.",
+  { clip, name: z.string(), all: z.boolean().optional() },
+  (a) => call("remove_effect", a));
+
+tool("list_transitions", "List installed video transitions.", { filter: z.string().optional() },
+  (a) => call("list_transitions", a));
+
+tool("add_transition", "Add a video transition to a clip edge. Default Cross Dissolve, 15 frames, at the clip end.",
+  {
+    clip,
+    name: z.string().optional(),
+    where: z.enum(["start", "end", "both"]).optional(),
+    duration: time.optional(),
+    single_sided: z.boolean().optional(),
+  },
+  (a) => call("add_transition", a));
+
+tool("remove_transition", "Remove the video transition at a clip's start, end, or both (default).",
+  { clip, where: z.enum(["start", "end", "both"]).optional() },
+  (a) => call("remove_transition", a));
+
+tool("move_clip", "Move a clip in time on its track: `to` an absolute timecode or `by` an offset (negative = earlier).",
+  { clip, to: time.optional(), by: time.optional() },
+  (a) => call("move_clip", a));
+
+tool("trim_clip",
+  "Trim a clip's edges like dragging them (content stays in place). start/end = new sequence times of the edges; or in/out = new source times at the edges. One undo step.",
+  { clip, start: time.optional(), end: time.optional(), in: time.optional(), out: time.optional() },
+  (a) => call("trim_clip", a));
+
+tool("remove_clips", "Remove clips from the timeline. ripple=true closes the gaps.",
+  { clips: z.array(z.string()).describe('Clip refs, e.g. ["V2:0","A2:0"]'), ripple: z.boolean().optional() },
+  (a) => call("remove_clips", a));
+
+tool("set_clip_enabled", "Enable or disable a clip (disabled clips stay on the timeline but don't render).",
+  { clip, enabled: z.boolean() },
+  (a) => call("set_clip_enabled", a));
+
 tool("list_export_presets", "List .epr export presets found on disk (user presets first).", { include_system: z.boolean().optional() },
   async (a) => {
     const all = presetDirs().flatMap((d) => findEprFiles(d));

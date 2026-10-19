@@ -76,5 +76,14 @@ async function handle(raw) {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(reply));
 }
 
-$("reconnect").addEventListener("click", connect);
+// Remember the port across plugin reloads and Premiere restarts.
+try {
+  const saved = localStorage.getItem("premiere-bridge-port");
+  if (saved) $("port").value = saved;
+} catch (e) { /* storage unavailable */ }
+
+$("reconnect").addEventListener("click", () => {
+  try { localStorage.setItem("premiere-bridge-port", String(port())); } catch (e) { /* ignore */ }
+  connect();
+});
 connect();

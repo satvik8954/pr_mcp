@@ -77,7 +77,9 @@ function tc(tickTime, c) {
 function parseFrames(t, c) {
   if (t === undefined || t === null || t === "") throw new Error("time required");
   if (typeof t === "number") return Math.round(t * c.fps);
-  const s = String(t).trim();
+  let s = String(t).trim();
+  // A leading "-" applies to the whole value ("-00:00:01:00" = minus one second).
+  if (/^-/.test(s) && !/^-?\d+(\.\d+)?[fs]?$/i.test(s)) return -parseFrames(s.slice(1), c);
   let m;
   if ((m = s.match(/^(-?\d+)f$/i))) return Number(m[1]);
   if ((m = s.match(/^(-?[\d.]+)s?$/i))) return Math.round(Number(m[1]) * c.fps);
@@ -392,6 +394,15 @@ async function getTimeline(args) {
       }
       tr.clips.push(cl);
     }
+    if (t.kind === "V") {
+      try {
+        const trans = t.track.getTrackItems(C.TrackItemType.TRANSITION, false) || [];
+        if (trans.length) {
+          tr.transitions = [];
+          for (const x of trans) tr.transitions.push({ name: await x.getName(), start: tc(await x.getStartTime(), c), end: tc(await x.getEndTime(), c) });
+        }
+      } catch (e) { /* host without transition items */ }
+    }
     if (args.skip_empty && !tr.clips.length) continue;
     out.tracks.push(tr);
   }
@@ -452,20 +463,34 @@ async function placeClip(args) {
     insert
       ? editor.createInsertProjectItemAction(entry.item, at, vIdx, aIdx, false)
       : editor.createOverwriteItemAction(entry.item, at, vIdx, aIdx));
-  // Find what landed at that time on the target track.
-  const target = kind + (index + 1);
-  let placed = null;
+  return { ok: true, placed: await clipStartingAt(c, kind + (index + 1), at) };
+}
+
+// The clip that starts at `at` on a track, described compactly (or null).
+async function clipStartingAt(c, trackRef, at) {
   try {
-    const { track } = await getTrack(c.seq, target);
+    const { track } = await getTrack(c.seq, trackRef);
     const clips = await clipsOf(track);
     for (let i = 0; i < clips.length; i++) {
       if (Math.abs(Number((await clips[i].getStartTime()).ticks) - Number(at.ticks)) < c.tpf / 2) {
-        placed = { ref: target + ":" + i, name: await clips[i].getName(), start: tc(await clips[i].getStartTime(), c), end: tc(await clips[i].getEndTime(), c) };
-        break;
+        return describeClip(c, clips[i], trackRef + ":" + i);
       }
     }
   } catch (e) { /* track may not exist if insert created it */ }
-  return { ok: true, placed };
+  return null;
+}
+
+async function describeClip(c, it, ref) {
+  const d = {
+    ref,
+    name: await it.getName(),
+    start: tc(await it.getStartTime(), c),
+    end: tc(await it.getEndTime(), c),
+    in: tc(await it.getInPoint(), c),
+    out: tc(await it.getOutPoint(), c),
+  };
+  try { if (await it.isDisabled()) d.disabled = true; } catch (e) { /* ignore */ }
+  return d;
 }
 
 async function replaceFootage(args) {
@@ -537,12 +562,10 @@ async function setParam(args) {
   const param = findParam(comp, args.param);
   const isLevel = args.component.toLowerCase() === "volume" && args.param.toLowerCase() === "level";
   const value = isLevel ? dbToGain(args.value) : args.value;
-  const actions = [];
-  if (param.isTimeVarying()) actions.push(param.createSetTimeVaryingAction(false));
-  transact(c.project, "Bridge: set " + param.displayName, () => {
-    actions.push(param.createSetValueAction(makeValue(param, value), true));
-    return actions;
-  });
+  transact(c.project, "Bridge: set " + param.displayName, () => [
+    param.isTimeVarying() ? param.createSetTimeVaryingAction(false) : null,
+    param.createSetValueAction(makeValue(param, value), true),
+  ]);
   return { ok: true, clip: clip.ref, param: param.displayName, now: await paramState(param, clip.item, c, isLevel) };
 }
 
@@ -599,6 +622,358 @@ async function setActiveSequence(args) {
   return { ok: true, active: seq.name };
 }
 
+// ---------- frames ----------
+
+// Writes a still of the sequence (all visible tracks composited) to dir/filename.
+async function exportFrame(args) {
+  const c = await ctx();
+  const t = args.time === undefined || args.time === null ? await c.seq.getPlayerPosition() : toTickTime(args.time, c);
+  const size = await c.seq.getFrameSize();
+  const w = Math.max(16, Math.round(args.width || 360));
+  const h = Math.round((size.height * w) / size.width);
+  const ok = await ppro.Exporter.exportSequenceFrame(c.seq, t, args.filename, args.dir, w, h);
+  return { ok: !!ok, time: tc(t, c), width: w, height: h };
+}
+
+// ---------- MOGRT ----------
+
+const CAPSULE = "AE.ADBE Capsule"; // the component that holds a MOGRT's parameters
+
+// MOGRT Source Text arrives either as a MogrtText object or as a string
+// "<binary header>{json}" where the text sits in mTextParam.mStyleSheet.mText
+// (older AE) or textEditValue (AE 14.3+).
+function parseTextJson(s) {
+  const b = s.indexOf("{");
+  if (b < 0) return null;
+  try {
+    const obj = JSON.parse(s.slice(b));
+    const ss = obj.mTextParam && obj.mTextParam.mStyleSheet;
+    const text = ss && ss.mText !== undefined ? ss.mText : obj.textEditValue;
+    return text === undefined ? null : { head: s.slice(0, b), obj, text: String(text) };
+  } catch (e) {
+    return null;
+  }
+}
+
+function readText(v) {
+  if (v && typeof v.getText === "function") return String(v.getText());
+  if (typeof v === "string") { const j = parseTextJson(v); if (j) return j.text; }
+  return null;
+}
+
+async function mogrtTextFields(item) {
+  const out = [];
+  for (const { comp, match, name } of await components(item)) {
+    if (match !== CAPSULE) continue;
+    const n = comp.getParamCount();
+    for (let i = 0; i < n; i++) {
+      const p = comp.getParam(i);
+      let v;
+      try { const kf = await p.getStartValue(); v = kf && kf.value ? kf.value.value : kf; } catch (e) { continue; }
+      const text = readText(v);
+      if (text !== null) out.push({ param: p, component: name, name: p.displayName, value: v, text });
+    }
+  }
+  return out;
+}
+
+async function insertMogrt(args) {
+  const c = await ctx();
+  const { kind, index } = parseTrack(args.track || "V2");
+  if (kind !== "V") throw new Error("MOGRTs go on a video track");
+  const at = toTickTime(args.time === undefined ? 0 : args.time, c);
+  const ref = kind + (index + 1);
+  // insertMogrtFromPath is an insert edit: later clips on this track get pushed
+  // right. Refuse that unless asked, so a title never shifts someone's edit.
+  if (!args.allow_ripple && index < (await c.seq.getVideoTrackCount())) {
+    const { track } = await getTrack(c.seq, ref);
+    for (const it of await clipsOf(track)) {
+      if (Number((await it.getEndTime()).ticks) > Number(at.ticks)) {
+        throw new Error(ref + " has a clip at or after " + tc(at, c) + " (\"" + (await it.getName()) + "\"); inserting would push it later. Use an empty track or pass allow_ripple=true.");
+      }
+    }
+  }
+  const editor = ppro.SequenceEditor.getEditor(c.seq);
+  let items = [];
+  let err = null;
+  c.project.lockedAccess(() => {
+    try { items = editor.insertMogrtFromPath(args.path, at, index, 0) || []; } catch (e) { err = e; }
+  });
+  if (err) throw err;
+  if (!items.length) throw new Error("Premiere inserted nothing from " + args.path);
+  if (args.duration !== undefined) {
+    // The template finishes loading asynchronously and resets its length to the
+    // template default, so set the end, wait, and re-apply until it sticks.
+    const want = Number(at.ticks) + parseFrames(args.duration, c) * c.tpf;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const clip = await resolveClip(c, ref + "@" + tc(at, c));
+      if (Number((await clip.item.getEndTime()).ticks) !== want) {
+        transact(c.project, "Bridge: MOGRT duration", () => clip.item.createSetEndAction(ppro.TickTime.createWithTicks(String(want))));
+      }
+      await new Promise((r) => setTimeout(r, 600));
+      const again = await resolveClip(c, ref + "@" + tc(at, c));
+      if (Number((await again.item.getEndTime()).ticks) === want) break;
+    }
+  }
+  const placed = await clipStartingAt(c, ref, at);
+  if (placed && args.text !== undefined) {
+    await setMogrtText({ clip: placed.ref, text: args.text, field: args.field });
+  }
+  if (placed && mogrtTextSupported()) placed.text = (await mogrtTextFields((await resolveClip(c, placed.ref)).item)).map((f) => f.text);
+  return { ok: true, placed };
+}
+
+// Premiere 26.x exposes no MOGRT parameters to UXP (no ppro.MogrtText, no
+// "AE.ADBE Capsule" component in the chain); Adobe's samples use APIs from 27.
+function mogrtTextSupported() {
+  return typeof ppro.MogrtText !== "undefined";
+}
+
+function requireMogrtText() {
+  if (!mogrtTextSupported()) {
+    let v = "this version";
+    try { v = uxp.host.version; } catch (e) { /* ignore */ }
+    throw new Error("MOGRT text editing needs Premiere Pro 27+ (UXP MogrtText API); Premiere " + v + " does not expose template text. Edit it in the Essential Graphics panel.");
+  }
+}
+
+async function getMogrtText(args) {
+  requireMogrtText();
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const fields = await mogrtTextFields(clip.item);
+  return { clip: clip.ref, fields: fields.map((f, i) => ({ field: i, param: f.name, text: f.text })) };
+}
+
+async function setMogrtText(args) {
+  requireMogrtText();
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const fields = await mogrtTextFields(clip.item);
+  if (!fields.length) throw new Error("no editable MOGRT text on " + clip.ref);
+  const idx = Number(args.field || 0);
+  const f = fields[idx];
+  if (!f) throw new Error("field " + idx + " not found; " + fields.length + " text field(s)");
+  const text = String(args.text);
+  let next;
+  if (f.value && typeof f.value.setText === "function") {
+    f.value.setText(text);
+    next = f.value;
+  } else if (typeof f.value === "string") {
+    const j = parseTextJson(f.value);
+    if (j.obj.mTextParam && j.obj.mTextParam.mStyleSheet) j.obj.mTextParam.mStyleSheet.mText = text;
+    if (j.obj.textEditValue !== undefined) { j.obj.textEditValue = text; j.obj.fontTextRunLength = [text.length]; }
+    next = j.head + JSON.stringify(j.obj);
+  } else {
+    throw new Error("this host exposes MOGRT text read-only (" + Object.prototype.toString.call(f.value) + ")");
+  }
+  transact(c.project, "Bridge: MOGRT text", () => [
+    f.param.isTimeVarying() ? f.param.createSetTimeVaryingAction(false) : null,
+    f.param.createSetValueAction(f.param.createKeyframe(next), true),
+  ]);
+  const after = (await mogrtTextFields(clip.item))[idx];
+  if (!after || after.text !== text) throw new Error("Premiere accepted the change but the text reads back as " + JSON.stringify(after && after.text));
+  return { ok: true, clip: clip.ref, field: idx, text: after.text };
+}
+
+// ---------- effects ----------
+
+// Built-in components every clip has; removing them is not allowed.
+const INTRINSIC = ["motion", "opacity", "time remapping", "volume", "channel volume", "panner"];
+
+function norm(s) {
+  return String(s).toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+// Exact display/match name first, then a unique substring match.
+function pickName(entries, want, what) {
+  const w = norm(want);
+  const exact = entries.find((e) => norm(e.name) === w || norm(e.match || "") === w);
+  if (exact) return exact;
+  const partial = entries.filter((e) => norm(e.name).includes(w) || norm(e.match || "").includes(w));
+  if (partial.length === 1) return partial[0];
+  if (!partial.length) throw new Error(what + " '" + want + "' not found");
+  throw new Error(what + " '" + want + "' is ambiguous: " + partial.slice(0, 12).map((e) => e.name).join(", "));
+}
+
+async function videoEffects() {
+  const names = await ppro.VideoFilterFactory.getDisplayNames();
+  const matches = await ppro.VideoFilterFactory.getMatchNames();
+  return names.map((name, i) => ({ name, match: matches[i] }));
+}
+
+async function listEffects(args) {
+  const audio = args.type === "audio";
+  let all = audio ? (await ppro.AudioFilterFactory.getDisplayNames()).map((name) => ({ name })) : await videoEffects();
+  if (args.filter) all = all.filter((e) => norm(e.name + " " + (e.match || "")).includes(norm(args.filter)));
+  return { type: audio ? "audio" : "video", count: all.length, effects: all.slice(0, args.limit || 100) };
+}
+
+async function clipEffectNames(item) {
+  return (await components(item)).map((x) => x.name);
+}
+
+async function addEffect(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  let comp;
+  let picked;
+  if (clip.kind === "A") {
+    picked = pickName((await ppro.AudioFilterFactory.getDisplayNames()).map((name) => ({ name })), args.name, "audio effect");
+    comp = await ppro.AudioFilterFactory.createComponentByDisplayName(picked.name, clip.item);
+  } else {
+    picked = pickName(await videoEffects(), args.name, "video effect");
+    comp = await ppro.VideoFilterFactory.createComponent(picked.match);
+  }
+  const chain = await clip.item.getComponentChain();
+  transact(c.project, "Bridge: add " + picked.name, () => chain.createAppendComponentAction(comp));
+  return { ok: true, clip: clip.ref, added: picked.name, effects: await clipEffectNames(clip.item) };
+}
+
+async function removeEffect(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const want = norm(args.name);
+  if (INTRINSIC.map(norm).includes(want)) throw new Error("'" + args.name + "' is a built-in component and cannot be removed");
+  const comps = (await components(clip.item)).filter((x) => norm(x.name) === want || norm(x.match) === want);
+  if (!comps.length) throw new Error("effect '" + args.name + "' not on " + clip.ref + "; has: " + (await clipEffectNames(clip.item)).join(", "));
+  const target = args.all ? comps : [comps[comps.length - 1]]; // default: the most recently added
+  const chain = await clip.item.getComponentChain();
+  transact(c.project, "Bridge: remove " + args.name, () => target.map((x) => chain.createRemoveComponentAction(x.comp)));
+  return { ok: true, clip: clip.ref, removed: target.length, effects: await clipEffectNames(clip.item) };
+}
+
+// ---------- transitions ----------
+
+async function transitionEntries() {
+  // Only match names are exposed; derive a readable name from each.
+  return (await ppro.TransitionFactory.getVideoTransitionMatchNames()).map((match) => ({
+    match,
+    name: match.replace(/^(AE\.ADBE|PR\.ADBE|ADBE|AE\.AE_|AE\.)\s*/i, "").replace(/_/g, " ").replace(/\s+New$/i, ""),
+  }));
+}
+
+async function listTransitions(args) {
+  let all = await transitionEntries();
+  if (args.filter) all = all.filter((e) => norm(e.match).includes(norm(args.filter)));
+  return { count: all.length, transitions: all };
+}
+
+async function addTransition(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  if (clip.kind !== "V") throw new Error("the UXP API only adds video transitions");
+  const picked = pickName(await transitionEntries(), args.name || "Cross Dissolve", "transition");
+  const where = args.where || "end";
+  const sides = where === "both" ? [true, false] : [where === "start"];
+  const dur = parseFrames(args.duration === undefined ? "00:00:00:15" : args.duration, c) * c.tpf;
+  // createVideoTransition returns a Promise in 26.5 (the typings say otherwise);
+  // passing the Promise straight into the action silently adds nothing.
+  const made = [];
+  for (const atStart of sides) {
+    const opts = ppro.AddTransitionOptions();
+    opts.setApplyToStart(atStart);
+    opts.setDuration(ppro.TickTime.createWithTicks(String(dur)));
+    if (args.single_sided !== undefined) opts.setForceSingleSided(!!args.single_sided);
+    made.push({ tr: await ppro.TransitionFactory.createVideoTransition(picked.match), opts });
+  }
+  transact(c.project, "Bridge: " + picked.name, () => made.map((m) => clip.item.createAddVideoTransitionAction(m.tr, m.opts)));
+  // 26.5 does not list transitions via getTrackItems(TRANSITION), so there is
+  // nothing to read back; export_frame inside the transition shows it.
+  return { ok: true, clip: clip.ref, transition: picked.name, where, duration: framesToTc(dur / c.tpf, c.fps), verify: "export_frame inside the transition" };
+}
+
+async function removeTransition(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const where = args.where || "both";
+  const pos = where === "both" ? [C.TransitionPosition.START, C.TransitionPosition.END]
+    : [where === "start" ? C.TransitionPosition.START : C.TransitionPosition.END];
+  transact(c.project, "Bridge: remove transition", () => pos.map((p) => clip.item.createRemoveVideoTransitionAction(p)));
+  return { ok: true, clip: clip.ref, where, verify: "export_frame where the transition was" };
+}
+
+// ---------- move / trim / remove ----------
+
+function ticksOf(c, t) {
+  return parseFrames(t, c) * c.tpf;
+}
+
+async function moveClip(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const start = Number((await clip.item.getStartTime()).ticks);
+  let offset;
+  if (args.to !== undefined) offset = ticksOf(c, args.to) - start;
+  else if (args.by !== undefined) offset = ticksOf(c, args.by);
+  else throw new Error("give `to` (timecode) or `by` (offset)");
+  if (start + offset < 0) throw new Error("that would move the clip before 00:00:00:00");
+  transact(c.project, "Bridge: move clip", () => clip.item.createMoveAction(ppro.TickTime.createWithTicks(String(offset))));
+  const at = ppro.TickTime.createWithTicks(String(start + offset));
+  return { ok: true, clip: await clipStartingAt(c, clip.ref.split(":")[0], at) };
+}
+
+// Edge trims, like dragging a clip edge: content stays where it is in time.
+// Verified on 26.5: SetStart and SetInPoint both move the head edge (start and
+// in-point shift together); SetEnd and SetOutPoint both move the tail edge.
+// So start/end take sequence times, in/out take source times, one action each.
+async function trimClip(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  const it = clip.item;
+  const start = Number((await it.getStartTime()).ticks);
+  const end = Number((await it.getEndTime()).ticks);
+  const inP = Number((await it.getInPoint()).ticks);
+  const outP = Number((await it.getOutPoint()).ticks);
+  if (args.start !== undefined && args.in !== undefined) throw new Error("give start or in, not both");
+  if (args.end !== undefined && args.out !== undefined) throw new Error("give end or out, not both");
+  // Work out the new edges in sequence time so both can be validated.
+  const newStart = args.start !== undefined ? ticksOf(c, args.start) : args.in !== undefined ? start + (ticksOf(c, args.in) - inP) : start;
+  const newEnd = args.end !== undefined ? ticksOf(c, args.end) : args.out !== undefined ? end + (ticksOf(c, args.out) - outP) : end;
+  if (newStart === start && newEnd === end) throw new Error("give start, end, in or out (different from now)");
+  if (newStart < 0) throw new Error("start cannot be before 00:00:00:00");
+  if (newEnd <= newStart) throw new Error("the clip would have no length");
+  const T = (n) => ppro.TickTime.createWithTicks(String(n));
+  // Actions must be created under lockedAccess, i.e. inside the callback.
+  transact(c.project, "Bridge: trim clip", () => [
+    newStart !== start ? it.createSetStartAction(T(newStart)) : null,
+    newEnd !== end ? it.createSetEndAction(T(newEnd)) : null,
+  ]);
+  return { ok: true, clip: await describeClip(c, it, clip.ref) };
+}
+
+async function removeClips(args) {
+  const c = await ctx();
+  const refs = [].concat(args.clips || args.clip || []);
+  if (!refs.length) throw new Error("clips required");
+  const resolved = [];
+  for (const r of refs) resolved.push(await resolveClip(c, r));
+  const editor = ppro.SequenceEditor.getEditor(c.seq);
+  // The selection object is only valid inside its callback, so build the
+  // action and run the transaction there.
+  let done = false;
+  let err = null;
+  ppro.TrackItemSelection.createEmptySelection((sel) => {
+    try {
+      for (const r of resolved) sel.addItem(r.item, true);
+      transact(c.project, "Bridge: remove clips", () => editor.createRemoveItemsAction(sel, !!args.ripple, C.MediaType.VIDEO));
+      done = true;
+    } catch (e) {
+      err = e;
+    }
+  });
+  if (err) throw err;
+  if (!done) throw new Error("could not create a selection");
+  return { ok: true, removed: resolved.map((r) => r.ref), ripple: !!args.ripple, end: tc(await c.seq.getEndTime(), c) };
+}
+
+async function setClipEnabled(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  transact(c.project, "Bridge: " + (args.enabled ? "enable" : "disable") + " clip", () => clip.item.createSetDisabledAction(!args.enabled));
+  return { ok: true, clip: clip.ref, enabled: !(await clip.item.isDisabled()) };
+}
+
 // Escape hatch: run arbitrary async JS with ppro + helpers in scope.
 async function runJs(args) {
   // eslint-disable-next-line no-new-func
@@ -625,7 +1000,22 @@ const handlers = {
   set_track_mute: setTrackMute,
   move_playhead: movePlayhead,
   export_sequence: exportSequence,
+  export_frame: exportFrame,
+  insert_mogrt: insertMogrt,
+  get_mogrt_text: getMogrtText,
+  set_mogrt_text: setMogrtText,
+  list_effects: listEffects,
+  add_effect: addEffect,
+  remove_effect: removeEffect,
+  list_transitions: listTransitions,
+  add_transition: addTransition,
+  remove_transition: removeTransition,
+  move_clip: moveClip,
+  trim_clip: trimClip,
+  remove_clips: removeClips,
+  set_clip_enabled: setClipEnabled,
   run_js: runJs,
 };
+api.handlers = handlers;
 
 module.exports = { handlers, hello };
