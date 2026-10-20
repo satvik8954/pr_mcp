@@ -1016,20 +1016,30 @@ async function splitOne(c, clip, at) {
   for (const x of await clipsOf(track)) last = Math.max(last, await N(x.getEndTime()));
   const D = last - start + c.tpf * Math.round(c.fps); // copy lands 1 s clear of the track's last clip
   const editor = ppro.SequenceEditor.getEditor(c.seq);
-  transact(c.project, "Bridge: split (copy)", () => editor.createCloneTrackItemAction(it, T(D), 0, 0, clip.kind === "V", false));
+  // align to video frames even for audio, so the copy lands on frame-exact times
+  transact(c.project, "Bridge: split (copy)", () => editor.createCloneTrackItemAction(it, T(D), 0, 0, true, false));
+  // audio items can still sit a hair off a frame boundary: match within half a frame
+  const near = (a, b) => Math.abs(a - b) < c.tpf / 2;
   let copy = null;
-  for (const x of await clipsOf(track)) if ((await N(x.getStartTime())) === start + D) copy = x;
+  for (const x of await clipsOf(track)) if (near(await N(x.getStartTime()), start + D)) copy = x;
   if (!copy) throw new Error(clip.ref + ": the copy did not appear; nothing was cut");
-  transact(c.project, "Bridge: split", () => [
-    it.createSetEndAction(T(at)),
-    copy.createSetStartAction(T(at + D)),
-    copy.createMoveAction(T(-D)),
-  ]);
+  const copyStart = await N(copy.getStartTime());
+  try {
+    transact(c.project, "Bridge: split", () => [
+      it.createSetEndAction(T(at)),
+      copy.createSetStartAction(T(at + (copyStart - start))),
+      copy.createMoveAction(T(-(copyStart - start))),
+    ]);
+  } catch (e) {
+    // don't leave the parked copy behind in a real edit
+    try { await liftItems(c, [copy]); } catch (e2) { /* best effort */ }
+    throw e;
+  }
   const clips = await clipsOf(track);
   const halves = [];
   for (let i = 0; i < clips.length; i++) {
     const s = await N(clips[i].getStartTime());
-    if (s === start || s === at) halves.push(await describeClip(c, clips[i], trackRef + ":" + i));
+    if (near(s, start) || near(s, at)) halves.push(await describeClip(c, clips[i], trackRef + ":" + i));
   }
   if (halves.length !== 2 || halves[0].end !== ticksToTc(at, c)) throw new Error(clip.ref + ": split read-back is wrong: " + JSON.stringify(halves));
   return halves;
@@ -1044,6 +1054,155 @@ async function splitClip(args) {
   // Partner refs shift once clips are added, so resolve them again by time.
   for (const p of partners) results.push(await splitOne(c, await resolveClip(c, p.ref.split(":")[0] + "@" + ticksToTc(at - c.tpf, c)), at));
   return { ok: true, at: ticksToTc(at, c), pieces: results };
+}
+
+// ---------- speed ramp ----------
+// Premiere 26.5's UXP API exposes clip speed read-only and no Time Remapping
+// component, so the server renders the ramped section (ramp_render.py) and
+// these two calls handle the timeline: ramp_prepare reads what to render,
+// ramp_apply swaps the section for the render and closes the gap.
+
+const MOTION_COPY = ["Position", "Scale", "Scale Width", "Rotation", "Anchor Point",
+  "Crop Left", "Crop Top", "Crop Right", "Crop Bottom"];
+
+async function rampPrepare(args) {
+  const c = await ctx();
+  const clip = await resolveClip(c, args.clip);
+  if (clip.kind !== "V") throw new Error("speed ramps work on video clips");
+  const it = clip.item;
+  const speed = await it.getSpeed();
+  if (Math.abs(speed - 1) > 1e-6) throw new Error(clip.ref + " already plays at " + Math.round(speed * 100) + "%; set it back to 100% first");
+  if (await it.isSpeedReversed()) throw new Error(clip.ref + " is reversed; un-reverse it first");
+  const cs = await N(it.getStartTime());
+  const ce = await N(it.getEndTime());
+  const s = args.start !== undefined ? ticksOf(c, args.start) : cs;
+  const e = args.end !== undefined ? ticksOf(c, args.end) : ce;
+  if (s < cs || e > ce || e - s < 10 * c.tpf) {
+    throw new Error("ramp range must be inside " + clip.ref + " (" + ticksToTc(cs, c) + "–" + ticksToTc(ce, c) + ") and at least 10 frames long");
+  }
+  const pi = await it.getProjectItem();
+  const media = await ppro.ClipProjectItem.cast(pi).getMediaFilePath();
+  if (!media) throw new Error(clip.ref + " has no media file (graphic or nested sequence?)");
+  const inP = await N(it.getInPoint());
+  return {
+    clip: clip.ref, name: await it.getName(), media, project: c.project.name,
+    src_in: (inP + (s - cs)) / TICKS_PER_SECOND, src_out: (inP + (e - cs)) / TICKS_PER_SECOND,
+    start: ticksToTc(s, c), end: ticksToTc(e, c), start_ticks: s, end_ticks: e,
+    tpf: c.tpf, fps: round(c.fps),
+  };
+}
+
+async function motionSnapshot(c, item) {
+  const comp = await findComponent(item, "Motion");
+  const out = {};
+  const keyed = [];
+  const n = comp.getParamCount();
+  for (let i = 0; i < n; i++) {
+    const p = comp.getParam(i);
+    if (!MOTION_COPY.includes(p.displayName)) continue;
+    try {
+      let v;
+      if (p.isTimeVarying()) {
+        keyed.push(p.displayName);
+        v = await p.getValueAtTime(await item.getInPoint());  // value where the section starts
+      } else {
+        const kf = await p.getStartValue();
+        v = kf && kf.value ? kf.value.value : kf;
+      }
+      const sv = serValue(v);
+      if (sv !== null && sv !== "?") out[p.displayName] = sv;
+    } catch (e) { /* skip unreadable params */ }
+  }
+  return { values: out, keyed };
+}
+
+async function liftItems(c, items) {
+  const editor = ppro.SequenceEditor.getEditor(c.seq);
+  let done = false;
+  let err = null;
+  ppro.TrackItemSelection.createEmptySelection((sel) => {
+    try {
+      for (const it of items) sel.addItem(it, true);
+      transact(c.project, "Bridge: speed ramp (lift)", () => editor.createRemoveItemsAction(sel, false, C.MediaType.VIDEO));
+      done = true;
+    } catch (e) { err = e; }
+  });
+  if (err) throw err;
+  if (!done) throw new Error("could not create a selection");
+}
+
+async function rampApply(args) {
+  const c = await ctx();
+  const S = Number(args.start_ticks);
+  const E = Number(args.end_ticks);
+  let clip = await resolveClip(c, args.clip);
+  const trackRef = clip.ref.split(":")[0];
+  const vIdx = parseTrack(trackRef).index;
+
+  // 1. isolate the section: cut at the range edges (linked audio too)
+  if (S > (await N(clip.item.getStartTime()))) await splitClip({ clip: clip.ref, at: ticksToTc(S, c), linked: true });
+  let sect = await resolveClip(c, trackRef + "@" + ticksToTc(S, c));
+  if (E < (await N(sect.item.getEndTime()))) await splitClip({ clip: sect.ref, at: ticksToTc(E, c), linked: true });
+  sect = await resolveClip(c, trackRef + "@" + ticksToTc(S, c));
+
+  const motion = await motionSnapshot(c, sect.item);
+  const otherFx = (await components(sect.item)).map((x) => x.name).filter((n) => !["Motion", "Opacity"].includes(n));
+  const partners = await linkedPartners(c, sect);
+
+  // 2. lift the section and its audio (no ripple yet)
+  await liftItems(c, [sect.item].concat(partners.map((p) => p.item)));
+
+  // 3. import the render and drop it in where the section was
+  const root = ppro.ProjectItem.cast(await c.project.getRootItem());
+  if (!(await c.project.importFiles([args.file], true, root, false))) throw new Error("Premiere refused to import " + args.file);
+  const want = String(args.file).replace(/\//g, "\\").toLowerCase();
+  let item = null;
+  for (const e of await allItems(c.project)) {
+    if (e.bin) continue;
+    try {
+      const m = await ppro.ClipProjectItem.cast(e.item).getMediaFilePath();
+      if (m && m.replace(/\//g, "\\").toLowerCase() === want) item = e.item;
+    } catch (err) { /* not a clip */ }
+  }
+  if (!item) throw new Error("imported the ramp but could not find it in the project");
+  const editor = ppro.SequenceEditor.getEditor(c.seq);
+  transact(c.project, "Bridge: speed ramp (place)", () => editor.createOverwriteItemAction(item, T(S), vIdx, 0));
+  const ramp = await resolveClip(c, trackRef + "@" + ticksToTc(S, c));
+
+  // 4. same framing as the original
+  if (Object.keys(motion.values).length) {
+    await setMotion({ clip: ramp.ref, values: motion.values });
+  }
+
+  // 5. close the gap on this clip's own tracks (video + its linked audio)
+  const rampEnd = await N(ramp.item.getEndTime());
+  const delta = E - rampEnd;
+  const moved = [];
+  if (args.ripple !== false && delta > 0) {
+    const tracks = [trackRef].concat(partners.map((p) => p.ref.split(":")[0]));
+    const toMove = [];
+    for (const ref of [...new Set(tracks)]) {
+      const { track } = await getTrack(c.seq, ref);
+      for (const it of await clipsOf(track)) {
+        if ((await N(it.getStartTime())) >= E) toMove.push({ it, ref });
+      }
+    }
+    if (toMove.length) {
+      transact(c.project, "Bridge: speed ramp (ripple)", () => toMove.map((m) => m.it.createMoveAction(T(-delta))));
+      for (const m of toMove) moved.push(m.ref);
+    }
+  }
+  const notes = [];
+  if (partners.length) notes.push("the ramped section's audio was removed (" + partners.map((p) => p.ref.split(":")[0]).join(", ") + ")");
+  if (motion.keyed.length) notes.push("Motion keyframes were not copied, only their values at the ramp start: " + motion.keyed.join(", "));
+  if (otherFx.length) notes.push("effects not copied onto the ramp: " + otherFx.join(", "));
+  if (delta > 0 && args.ripple !== false) notes.push("only " + [...new Set(moved)].join(", ") + " moved; other tracks (music, overlays, captions) did not");
+  return {
+    ok: true, ramp: await describeClip(c, ramp.item, ramp.ref),
+    original: ticksToTc(E - S, c), now: ticksToTc(rampEnd - S, c),
+    saved: delta > 0 ? ticksToTc(delta, c) : "00:00:00:00",
+    rippled: args.ripple !== false && delta > 0, moved_clips: moved.length, notes,
+  };
 }
 
 // ---------- markers ----------
@@ -1227,6 +1386,8 @@ const handlers = {
   remove_clips: removeClips,
   set_clip_enabled: setClipEnabled,
   split_clip: splitClip,
+  ramp_prepare: rampPrepare,
+  ramp_apply: rampApply,
   list_markers: listMarkers,
   add_marker: addMarker,
   remove_markers: removeMarkers,

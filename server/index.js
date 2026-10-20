@@ -6,6 +6,8 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -454,6 +456,90 @@ tool("set_sequence_settings",
     max_render_quality: z.boolean().optional(),
   },
   (a) => call("set_sequence_settings", a));
+
+// ---------- speed ramp ----------
+
+const RAMP_SCRIPT = path.join(path.dirname(fileURLToPath(import.meta.url)), "ramp_render.py");
+
+// Python with PyAV + numpy (bundles ffmpeg). PREMIERE_BRIDGE_PYTHON wins.
+let rampPython = null;
+function findRampPython() {
+  if (rampPython) return rampPython;
+  const home = os.homedir();
+  const candidates = [
+    process.env.PREMIERE_BRIDGE_PYTHON,
+    path.join(home, "miniconda3", "python.exe"),
+    path.join(home, "anaconda3", "python.exe"),
+    path.join(home, "miniforge3", "python.exe"),
+    "python", "python3",
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    if ((bin.includes("\\") || bin.includes("/")) && !fs.existsSync(bin)) continue;
+    const r = spawnSync(bin, ["-c", "import av, numpy"], { encoding: "utf8", windowsHide: true, timeout: 30000 });
+    if (r.status === 0) return (rampPython = bin);
+  }
+  throw new Error("speed_ramp needs Python with PyAV and numpy (pip install av numpy); set PREMIERE_BRIDGE_PYTHON to that python");
+}
+
+function runRamp(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(findRampPython(), [RAMP_SCRIPT, ...args], { windowsHide: true });
+    let out = "";
+    let err = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      const done = out.split(/\r?\n/).map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((m) => m && m.event === "done");
+      if (code === 0 && done) resolve(done);
+      else reject(new Error("ramp render failed (code " + code + "): " + (err || out).trim().split(/\r?\n/).slice(-3).join(" | ")));
+    });
+  });
+}
+
+function parsePeak(v) {
+  if (typeof v === "number") return v > 20 ? v / 100 : v; // 300 -> 3.0, 3 -> 3.0
+  const m = String(v).trim().match(/^([\d.]+)\s*(%|x)?$/i);
+  if (!m) throw new Error('peak must look like 3, "3x" or "300%"');
+  return m[2] === "%" || Number(m[1]) > 20 ? Number(m[1]) / 100 : Number(m[1]);
+}
+
+tool("speed_ramp",
+  "Speed-ramp part of a video clip: 100% at both ends, eased up to `peak` (e.g. 3 or \"300%\") in the middle, with motion blur from blended frames. Premiere's API can't keyframe Time Remapping, so the section is rendered (PyAV) and swapped into the timeline with the clip's Motion settings; the section's audio is removed and the clip's own tracks ripple to close the gap (ripple=false leaves it). Other tracks (music, overlays, captions) don't move.",
+  {
+    clip,
+    start: time.optional().describe("Ramp range start (sequence time, default clip start)"),
+    end: time.optional().describe("Ramp range end (default clip end)"),
+    peak: z.union([z.number(), z.string()]).optional().describe('Top speed, default 3 = 300%'),
+    ease: z.number().optional().describe("Share of the range spent speeding up / slowing down on each side, 0.05-0.5, default 0.35"),
+    motion_blur: z.number().optional().describe("0 = none, default 0.5 (half-frame blend), 1 = heavy"),
+    ripple: z.boolean().optional().describe("Close the gap on the clip's own tracks (default true)"),
+    codec: z.enum(["h264", "prores"]).optional().describe("h264 (default, small) or prores (422 HQ, large)"),
+  },
+  async (a) => {
+    const prep = await call("ramp_prepare", { clip: a.clip, start: a.start, end: a.end });
+    const peak = parsePeak(a.peak ?? 3);
+    if (peak <= 0 || peak > 20) throw new Error("peak must be between 0 and 2000%");
+    const dir = path.join(os.homedir(), "Documents", "premiere-bridge", "renders", prep.project.replace(/\.prproj$/i, "").replace(/[<>:"/\\|?*]/g, "_"));
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+    const base = prep.name.replace(/\.[^.]+$/, "").replace(/[<>:"/\\|?*]/g, "_");
+    const file = path.join(dir, `${base}_ramp${Math.round(peak * 100)}_${stamp}.${a.codec === "prores" ? "mov" : "mp4"}`);
+    const t0 = Date.now();
+    const render = await runRamp([
+      "--src", prep.media, "--in", String(prep.src_in), "--out", String(prep.src_out),
+      "--fps-num", "254016000000", "--fps-den", String(prep.tpf),
+      "--peak", String(peak), "--ease", String(a.ease ?? 0.35), "--shutter", String(a.motion_blur ?? 0.5),
+      "--codec", a.codec || "h264", "--output", file,
+    ]);
+    const applied = await call("ramp_apply", {
+      clip: prep.clip, start_ticks: prep.start_ticks, end_ticks: prep.end_ticks, file, ripple: a.ripple,
+    });
+    return {
+      ...applied, range: [prep.start, prep.end], peak: `${Math.round(peak * 100)}%`,
+      mean_speed: `${Math.round(render.mean_speed * 100)}%`, file, render_seconds: Math.round((Date.now() - t0) / 100) / 10,
+    };
+  });
 
 // ---------- pre-export check (logic lives here so it can see the filesystem) ----------
 

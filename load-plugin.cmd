@@ -11,13 +11,13 @@ powershell -NoProfile -Command "if (-not (Get-NetTCPConnection -LocalPort 14001 
 if errorlevel 1 (
   echo Starting UXP devtools service...
   start "UXP devtools service" /min cmd /c %UXP% service start
-  timeout /t 4 /nobreak >nul
+  ping -n 5 127.0.0.1 >nul
 )
 
 cd /d "%ROOT%plugin"
 for /l %%i in (1,1,30) do (
   %UXP% plugin load --manifest manifest.json --apps premierepro 2>nul | findstr /c:"Plugin Load Successfull" >nul && goto loaded
-  timeout /t 2 /nobreak >nul
+  ping -n 3 127.0.0.1 >nul
 )
 echo Could not load the plugin. Is Premiere running with developer mode on? If Premiere was started before the service, restart Premiere and run this again.
 exit /b 1

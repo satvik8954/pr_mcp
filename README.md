@@ -118,6 +118,7 @@ Every tool returns a single line of compact JSON, and errors come back as `{"ok"
 | `move_playhead` | Jump the playhead |
 | `create_sequence` / `set_active_sequence` | Sequences, optionally from a `.sqpreset` |
 | `split_clip` | ✂️ Cut a clip at a timecode (razor). Effects and keyframes carry over to both halves; `linked` also cuts the matching audio |
+| `speed_ramp` | 🏎 Ramp part of a clip: 100% → `peak` (e.g. `"300%"`) → 100% with eased ramps and motion blur. Renders the section (PyAV), swaps it in with the clip's Motion settings, removes that section's audio and ripples the clip's own tracks. Options: `start`/`end`, `ease`, `motion_blur`, `ripple`, `codec` |
 | `fit_clip` | Fit an image into a box `[x, y, w, h]` (sequence pixels), `contain` or `cover` (crops the overflow). Size is read from the PNG/JPEG |
 | `add_marker` / `remove_markers` | Markers at a time, with name, comment, duration, type (comment/chapter) and colour |
 | `set_sequence_settings` | Frame size, fps, linear-colour compositing, bit depth. Changing fps re-snaps clips to the new frame grid |
@@ -225,6 +226,7 @@ pr_mcp/
 |---|---|---|
 | `PREMIERE_BRIDGE_PORT` | `47823` | WebSocket port. Set the same port in the panel |
 | `PREMIERE_BRIDGE_PRESET_DIRS` | – | Extra `;`-separated folders to search for `.epr` presets |
+| `PREMIERE_BRIDGE_PYTHON` | auto (miniconda / anaconda / `python`) | Python with `av` and `numpy` for `speed_ramp` (`pip install av numpy`) |
 | `PREMIERE_BRIDGE_HTTP` | off | e.g. `47824` serves `POST /tool/<name>` for curl testing. Run with `--no-stdio` to use it standalone |
 
 Only one server can own the port at a time. A second Claude session reports `port 47823 already in use` via `bridge_status`.
@@ -301,6 +303,7 @@ All of these were run over real MCP stdio with `server/test-client.js`.
 - **AE-made MOGRTs need After Effects** of the matching version to render. Without it they show *Media Offline*. Premiere-made (`.prgraphic`) templates render on their own.
 - **Trim actions move edges.** `SetStart` and `SetInPoint` both trim the head (start and in-point shift together), and `SetEnd` / `SetOutPoint` both trim the tail. `trim_clip` uses one action per edge.
 - **Some calls are async despite the typings.** `TransitionFactory.createVideoTransition()` returns a Promise; passing it unawaited silently adds nothing.
+- **Clip speed is read-only.** UXP exposes `getSpeed()` but no setter and no Time Remapping component (only Motion and Opacity are in the chain), so `speed_ramp` renders the section with PyAV: eased 1×→peak→1× curve, frames blended per output frame for motion blur, H.264 (or ProRes 422 HQ) tagged Rec.709. Renders go to `Documents/premiere-bridge/renders/<project>/`. Verified live on 26.5.1: a 4 s section at 300% became 1.7 s, joins measured smoother than ordinary adjacent frames, Scale carried over, linked audio stayed in sync. Only the clip's own tracks ripple, so re-check overlays and captions after the ramp point.
 - **No razor before 27.1.** `split_clip` clones the clip into empty space past the end of its track, trims both pieces, and slides the copy back. That's two undo steps instead of one.
 - **Captions are mostly closed to third-party plugins.** The public API can read caption tracks but can't create one, place an SRT on the timeline, or style captions. Adobe's own caption panel uses a private module (`dvascripting`) that third-party plugins can't load. `prepare_srt` fixes timing and tails in the file instead, before import.
 - **Speech to Text is in the API** (`Transcript.transcribeClipProjectItem`, `exportToJSON` with word timings), but it needs Adobe's language packs, which come through Creative Cloud.
