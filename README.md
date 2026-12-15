@@ -13,7 +13,7 @@ through one-line tool calls that return compact JSON, with no screenshots and no
 ![UXP](https://img.shields.io/badge/Adobe-UXP-FF0000?logo=adobe&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-11-0078D6?logo=windows&logoColor=white)
 
-[Quick start](#-quick-start) · [Tools](#-tools) · [Workflow](#-example-reel-workflow) · [How it works](#-how-it-works) · [Troubleshooting](#-troubleshooting)
+[Quick start](#-quick-start) · [Performance](#-performance-time-and-tokens) · [Tools](#-tools) · [Workflow](#-example-reel-workflow) · [How it works](#-how-it-works) · [Known issues](#-known-issues) · [Troubleshooting](#-troubleshooting)
 
 </div>
 
@@ -25,14 +25,59 @@ Editing in Premiere through computer use means a screenshot for every look and a
 
 | | Screenshots + clicks | Premiere Bridge |
 |---|---|---|
-| Read the timeline | Screenshot, then squint at it | `get_timeline` returns **~1 KB of JSON** in **~10 ms** |
-| See the actual frame | Full-desktop screenshot | `export_frame` returns **one 360 px PNG (~6–50 KB)** of just the sequence |
-| Keyframe Scale 100 → 89 → 89 → 100 | ~10 clicks across panels | **1 call** |
+| Read the timeline | Screenshot (~1,400–1,850 tokens), then squint at it | `get_timeline`: **~2 KB of JSON (~600 tokens)** for 17 clips, in **~11 ms** |
+| See the actual frame | Full-desktop screenshot (~1,400–1,850 tokens) | `export_frame`: **one 360 px PNG (~100–300 tokens)** of just the sequence, in ~1 s |
+| Keyframe Scale 100 → 89 → 89 → 100 | ~10 clicks across panels, a screenshot after each | **1 call** |
+| Move or trim a clip | Drag, screenshot, check, retry if it missed | **1 call**, ~50-token reply with the new timecodes |
 | Import a PNG sequence | File dialog and typing | **1 call**, folder path in |
 | Replace Footage | Right-click menu and dialog | **1 call** |
 | Export | Export mode, preset menu, path | **1 call**, waits for the render |
 
-Every value is exact: timecodes, Scale, Position, Volume in dB, and keyframes. Nothing is guessed from pixels.
+Every value is exact: timecodes, Scale, Position, Volume in dB, and keyframes. Nothing is guessed from pixels. The numbers above are explained in [Performance](#-performance-time-and-tokens).
+
+---
+
+## ⚡ Performance: time and tokens
+
+### Real sessions, before and after
+
+| | Computer use (screenshots + clicks) | Premiere Bridge |
+|---|---|---|
+| One LHW reel graphics pass (Oct 18 2026) | **~$12–14** API-equivalent; ~40% of it spent on Premiere screenshots; described by the editor as taking "an eternity" | No screenshots at all. Reads are JSON, visual checks are 360 px frames |
+| Per action | A model turn per click, plus a screenshot to see what happened | Milliseconds per call; `batch` runs many calls in one turn |
+| Failure modes | Drags that miss, stolen focus (Windows TextInputHost overlay), garbled typing in file dialogs | Exact API calls; errors come back as JSON with a hint |
+
+### Speed (measured on Premiere 26.5.1)
+
+| Call | Time |
+|---|---|
+| `ping` round trip | **2–4 ms** |
+| `get_timeline` with full effect values | **~11 ms** |
+| `batch` of 5 mixed calls | **0.3 s** total |
+| `export_frame` (360 px PNG, returned as an image) | **~1 s** |
+| `export_sequence`, 5 s of 1080×1920 H.264 | **2.4 s** |
+| `speed_ramp` render, one 10–20 frame 4K phone clip | **2.1–4.2 s** |
+
+Times are plugin-side or end-to-end over MCP stdio with `server/test-client.js`, on a Windows 11 laptop.
+
+### Tokens
+
+| What Claude reads | Size | ≈ Tokens |
+|---|---|---|
+| Desktop screenshot, 1920×1080 (scaled to 1568×882) | image | **~1,840** |
+| Desktop screenshot, 1366×768 | image | **~1,400** |
+| `export_frame`, 360×203 (16:9 sequence) | image | **~100** |
+| `export_frame`, 360×640 (9:16 reel) | image | **~310** |
+| `get_timeline` `effects:"none"`, 4 tracks / 17 clips (real pm2 project) | 1,877 bytes | **~600** |
+| `move_clip` reply | 146 bytes | **~50** |
+| `set_param` reply | 51 bytes | **~17** |
+
+How these are estimated: image tokens ≈ width × height ÷ 750, with the long edge capped at 1568 px (Claude's image sizing); JSON tokens ≈ bytes ÷ 3, which is conservative for JSON.
+
+**What that means per task:**
+- **Reading the timeline:** one screenshot costs ~3× the tokens of the JSON, and still doesn't give exact timecodes or effect values; reading those needs more zoomed screenshots and clicks into Effect Controls.
+- **One edit:** computer use needs at least a before and an after screenshot (~2,800–3,700 tokens). The bridge call plus its reply is ~50–100 tokens, so roughly **30–70× fewer tokens** per edit.
+- **Checking the picture:** `export_frame` shows only the sequence, at ~100–310 tokens, instead of the whole desktop at ~1,400–1,840.
 
 ---
 
@@ -118,7 +163,7 @@ Every tool returns a single line of compact JSON, and errors come back as `{"ok"
 | `move_playhead` | Jump the playhead |
 | `create_sequence` / `set_active_sequence` | Sequences, optionally from a `.sqpreset` |
 | `split_clip` | ✂️ Cut a clip at a timecode (razor). Effects and keyframes carry over to both halves; `linked` also cuts the matching audio |
-| `speed_ramp` | 🏎 Ramp part of a clip: 100% → `peak` (e.g. `"300%"`) → 100% with eased ramps and motion blur. Renders the section (PyAV), swaps it in with the clip's Motion settings, removes that section's audio and ripples the clip's own tracks. Options: `start`/`end`, `ease`, `motion_blur`, `ripple`, `codec` |
+| `speed_ramp` | 🏎 Ramp part of a clip: 100% → `peak` (e.g. `"300%"`) → 100% with eased ramps and motion blur. Renders the section (PyAV), swaps it in with the clip's Motion settings, removes that section's audio and ripples the clip's own tracks. Options: `start`/`end`, `ease`, `motion_blur`, `ripple`, `codec`. ⚠️ **Don't use on phone footage yet**, see [Known issues](#-known-issues) |
 | `fit_clip` | Fit an image into a box `[x, y, w, h]` (sequence pixels), `contain` or `cover` (crops the overflow). Size is read from the PNG/JPEG |
 | `add_marker` / `remove_markers` | Markers at a time, with name, comment, duration, type (comment/chapter) and colour |
 | `set_sequence_settings` | Frame size, fps, linear-colour compositing, bit depth. Changing fps re-snaps clips to the new frame grid |
@@ -336,6 +381,24 @@ Everything here runs on the UXP `premierepro` API (types: `@adobe/premierepro` 2
 - ↩️ Edits are **undoable** (one undo step per call), except `replace_footage` and track mute/visibility, which the API doesn't make undoable.
 - 🔒 The WebSocket binds to **127.0.0.1** only.
 - ⚠️ `run_js` can do anything the Premiere API can. Treat it like a console.
+- 📸 **Before a destructive edit** (`speed_ramp`, `remove_clips`, ripple), read `get_timeline` with effects so the edit can be rebuilt. There is no undo tool yet, and `speed_ramp` takes several undo steps.
+
+---
+
+## 🐞 Known issues
+
+| Issue | Effect | Workaround |
+|---|---|---|
+| **`speed_ramp` ignores the rotation flag** | Phone clips stored as 3840×2160 with a −90° rotation render unrotated, so the swapped-in clip has the wrong framing even though Scale and Position are copied | Don't ramp phone footage until fixed. Undo by placing the original clips back and re-applying their Motion values |
+| `speed_ramp` on very short clips | A 10-frame clip at 300% becomes 3 frames and reads as a flash | Ramp only sections of about 1 s or longer |
+| `speed_ramp` drops the section's audio and ripples only its own tracks | Later clips on other tracks keep their place, leaving a gap | Close the gap with `move_clip`, or pass `ripple: false` |
+| One server per port | Every Claude session starts its own server; only the first gets `47823`, the rest report `port already in use` | Stop the other `premiere-bridge/server/index.js` processes (see Troubleshooting) |
+| `move_clip` / `trim_clip` don't touch linked audio | The audio stays behind | Call the tool again on the `A` track clip |
+| `place_clip` has no in/out | Placing a trimmed clip takes a place plus a `trim_clip` on the video and on the audio | Use `trim_clip` with `in` / `out` afterwards |
+| No tool to remove project bin items | Unused imports (e.g. old ramp renders) stay in the bin | `run_js`: `FolderItem.createRemoveItemAction` inside `api.transact` |
+| `get_timeline` rounds to 3 decimals | A restore can be off by a pixel or a sub-frame | Read exact values with `run_js` when it matters |
+
+In `run_js`, `api.findParam` takes a **component**, not a clip: `api.findParam(await api.findComponent(clip.item, "Motion"), "Scale")`.
 
 ---
 
@@ -345,7 +408,7 @@ Everything here runs on the UXP `premierepro` API (types: `@adobe/premierepro` 2
 |---|---|
 | `Premiere plugin not connected` | Run `load-plugin.cmd` and make sure the panel is open (*Window → UXP Plugins → Premiere Bridge*) and on the same port. The panel remembers the last port you connected with |
 | `Requires locked access` | A Premiere action was created outside `lockedAccess`. Inside `run_js`, build actions in the `api.transact(project, label, () => …)` callback |
-| `port 47823 already in use` | Another session owns the bridge. Close it or set `PREMIERE_BRIDGE_PORT` |
+| `port 47823 already in use` | Another session's server owns the port and the panel is connected to it. Find them with `Get-CimInstance Win32_Process -Filter "Name='node.exe'" \| ? CommandLine -like '*premiere-bridge*server*'`, stop the ones from idle sessions with `taskkill /PID <pid> /F`, and the current session's server takes the port within 5 s. Or give each session its own `PREMIERE_BRIDGE_PORT` |
 | `load-plugin.cmd` can't load | Restart Premiere with the devtools service already running, and check that developer mode is on |
 | `param 'X' not found; have: …` | The error lists the real names. They're localised in non-English Premiere |
 | `Illegal Parameter type` | An `undefined` argument reached the API. Please open an issue with the call |
