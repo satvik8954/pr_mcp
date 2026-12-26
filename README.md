@@ -47,6 +47,34 @@ Every value is exact: timecodes, Scale, Position, Volume in dB, and keyframes. N
 | Per action | A model turn per click, plus a screenshot to see what happened | Milliseconds per call; `batch` runs many calls in one turn |
 | Failure modes | Drags that miss, stolen focus (Windows TextInputHost overlay), garbled typing in file dialogs | Exact API calls; errors come back as JSON with a hint |
 
+### Real usage so far
+
+Counted from Claude Code's own session logs, Oct 18 – Dec 21 2026, across **7 sessions on 12 days**. One user, one laptop. This includes building and testing the bridge as well as editing.
+
+| | |
+|---|---|
+| Operations run | **1,282** (342 direct calls + 940 inside `batch`) |
+| Tool calls Claude had to make | **442**, so about **2.9 operations per call** |
+| Succeeded | **1,224 (95.5%)** |
+| Timeline edits (place, trim, move, split, remove, params, keyframes, fit, replace, transitions, effects, ramps) | **691**, of which **6 failed (99.1% success)** |
+| Operations per `batch` | median **6**, largest **58** (finished in 2.1 s) |
+| Tools used | **34** of 44 |
+| Text returned to Claude | 881 KB in total, **~690 bytes (≈ 230 tokens) per operation** |
+
+**Most used:** `place_clip` 189 · `trim_clip` 179 · `export_frame` 139 · `run_js` 121 · `get_timeline` 102 · `set_param` 89 · `set_active_sequence` 65 · `remove_clips` 49 · `move_clip` 46 · `fit_clip` 39 · `set_keyframes` 36
+
+**Why the 58 failures happened:**
+
+| Cause | Count |
+|---|---|
+| Panel not connected, or port owned by another session | 27 |
+| `export_frame` hit a PNG that Premiere was still writing (`EBUSY`) | 11 |
+| Everything else (stale clip refs, bad arguments, `run_js` errors) | 20 |
+
+**How long calls take in practice:** the speeds below are the bridge alone. In a real session Claude Code's own overhead is added, so the median wait was **0.6 s** for `get_timeline`, **1.6 s** for `export_frame`, **1.2 s** for a whole `batch` and **4.4 s** for `speed_ramp`.
+
+**Timeline reads get bigger on real projects:** the median `get_timeline` reply was **4.4 KB (≈ 1,500 tokens)** and the largest **45 KB (≈ 15,000 tokens)**, because every caption is listed as a clip. Pass `tracks` and `effects: "none"` to keep it small.
+
 ### Speed (measured on Premiere 26.5.1)
 
 | Call | Time |
@@ -392,6 +420,7 @@ Everything here runs on the UXP `premierepro` API (types: `@adobe/premierepro` 2
 | **`speed_ramp` ignores the rotation flag** | Phone clips stored as 3840×2160 with a −90° rotation render unrotated, so the swapped-in clip has the wrong framing even though Scale and Position are copied | Don't ramp phone footage until fixed. Undo by placing the original clips back and re-applying their Motion values |
 | `speed_ramp` on very short clips | A 10-frame clip at 300% becomes 3 frames and reads as a flash | Ramp only sections of about 1 s or longer |
 | `speed_ramp` drops the section's audio and ripples only its own tracks | Later clips on other tracks keep their place, leaving a gap | Close the gap with `move_clip`, or pass `ripple: false` |
+| `export_frame` can fail with `EBUSY` | Premiere is still writing the PNG when the server reads or moves it (11 of 139 calls) | Call it again |
 | One server per port | Every Claude session starts its own server; only the first gets `47823`, the rest report `port already in use` | Stop the other `premiere-bridge/server/index.js` processes (see Troubleshooting) |
 | `move_clip` / `trim_clip` don't touch linked audio | The audio stays behind | Call the tool again on the `A` track clip |
 | `place_clip` has no in/out | Placing a trimmed clip takes a place plus a `trim_clip` on the video and on the audio | Use `trim_clip` with `in` / `out` afterwards |
