@@ -75,6 +75,23 @@ Counted from Claude Code's own session logs, Oct 18 – Dec 21 2026, across **7 
 
 **Timeline reads get bigger on real projects:** the median `get_timeline` reply was **4.4 KB (≈ 1,500 tokens)** and the largest **45 KB (≈ 15,000 tokens)**, because every caption is listed as a clip. Pass `tracks` and `effects: "none"` to keep it small.
 
+### Tokens saved overall (estimate)
+
+For the same logged work, about **2.2 million tokens saved, roughly 85% fewer (~7×)**. Plausible range: 0.9–2.6 million, or 70–87% fewer (3–8×).
+
+| | Tokens |
+|---|---|
+| With the bridge: what Claude wrote, the replies and 37 frame images | **~375,000** |
+| Same work with screenshots and clicks (modelled) | **~2.5 million** (1.3–2.9 million) |
+
+The bridge side comes from the logs. The screenshot side is a **model, not a measurement**: nobody did the same edits both ways. It takes the 685 successful edits, 94 timeline reads and 127 frame checks, and assumes:
+
+- **Middle:** two ~1,600-token screenshots per edit (before and after), one per read or check
+- **Low:** one 1,400-token screenshot per edit
+- **High:** two 1,840-token (1080p) screenshots per edit
+
+It leaves out missed drags and retries, extra clicks per edit, and old screenshots being re-read on later turns, so the real saving is probably higher. The logs also include building and testing the bridge, which isn't editing work.
+
 ### Speed (measured on Premiere 26.5.1)
 
 | Call | Time |
@@ -104,7 +121,7 @@ How these are estimated: image tokens ≈ width × height ÷ 750, with the long 
 
 **What that means per task:**
 - **Reading the timeline:** one screenshot costs ~3× the tokens of the JSON, and still doesn't give exact timecodes or effect values; reading those needs more zoomed screenshots and clicks into Effect Controls.
-- **One edit:** computer use needs at least a before and an after screenshot (~2,800–3,700 tokens). The bridge call plus its reply is ~50–100 tokens, so roughly **30–70× fewer tokens** per edit.
+- **One edit:** computer use needs at least a before and an after screenshot (~2,800–3,700 tokens). The bridge call plus its reply is ~50–100 tokens, so roughly **30–70× fewer tokens** for a single small edit. Across real use, with large timeline reads and scripts included, it's closer to **3–8×** ([estimate](#tokens-saved-overall-estimate)).
 - **Checking the picture:** `export_frame` shows only the sequence, at ~100–310 tokens, instead of the whole desktop at ~1,400–1,840.
 
 ---
